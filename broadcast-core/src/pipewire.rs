@@ -168,6 +168,28 @@ pub fn parse_sources_as_devices(sources: &[serde_json::Value]) -> Vec<AudioDevic
     devices
 }
 
+/// Names of muted ALSA capture nodes in a `pactl list sources` payload.
+///
+/// Only `alsa_input.*` nodes are considered. When the default source is a
+/// filter chain's output (the clean mic), the ALSA device underneath feeds it
+/// and muting that device is invisible everywhere else: the filtered source
+/// still reports itself as live and unmuted while it emits digital silence,
+/// and WirePlumber persists the mute per route, so it survives reboots.
+/// Bluetooth and virtual sources are not part of that path and are ignored.
+pub fn muted_alsa_sources(sources: &[serde_json::Value]) -> Vec<String> {
+    sources
+        .iter()
+        .filter_map(|source| {
+            let name = source.get("name")?.as_str()?;
+            let muted = source
+                .get("mute")
+                .and_then(|m| m.as_bool())
+                .unwrap_or(false);
+            (muted && name.starts_with("alsa_input.")).then(|| name.to_string())
+        })
+        .collect()
+}
+
 // ---------------------------------------------------------------------------
 // Pure parsing / search functions (no I/O, fully testable)
 // ---------------------------------------------------------------------------

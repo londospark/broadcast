@@ -32,6 +32,8 @@ pub trait PipeWireBackend {
     fn get_default_source(&self) -> Result<String>;
     /// Set the default audio source by node name (pactl set-default-source).
     fn set_default_source(&self, source_name: &str) -> Result<()>;
+    /// Mute or unmute an audio source by node name (pactl set-source-mute).
+    fn set_source_mute(&self, source_name: &str, muted: bool) -> Result<()>;
     /// List all sinks as JSON (pactl list sinks).
     fn list_sinks(&self) -> Result<Vec<serde_json::Value>>;
     /// List all sources as JSON (pactl list sources).
@@ -124,6 +126,18 @@ impl PipeWireBackend for RealBackend {
             .context("Failed to run pactl set-default-source")?;
         if !status.success() {
             anyhow::bail!("pactl set-default-source failed for '{source_name}'");
+        }
+        Ok(())
+    }
+
+    fn set_source_mute(&self, source_name: &str, muted: bool) -> Result<()> {
+        let state = if muted { "1" } else { "0" };
+        let status = Command::new("pactl")
+            .args(["set-source-mute", source_name, state])
+            .status()
+            .context("Failed to run pactl set-source-mute")?;
+        if !status.success() {
+            anyhow::bail!("pactl set-source-mute failed for '{source_name}'");
         }
         Ok(())
     }

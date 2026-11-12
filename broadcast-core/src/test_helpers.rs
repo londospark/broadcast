@@ -25,6 +25,8 @@ pub struct MockBackend {
     pub unmuted_inputs: RefCell<Vec<u32>>,
     /// Tracks source names set as default.
     pub set_default_sources: RefCell<Vec<String>>,
+    /// Tracks (source_name, muted) for each set_source_mute call.
+    pub source_mutes: RefCell<Vec<(String, bool)>>,
 }
 
 impl MockBackend {
@@ -84,6 +86,13 @@ impl PipeWireBackend for MockBackend {
 
     fn list_sources(&self) -> Result<Vec<Value>> {
         Ok(self.sources.borrow().clone())
+    }
+
+    fn set_source_mute(&self, source_name: &str, muted: bool) -> Result<()> {
+        self.source_mutes
+            .borrow_mut()
+            .push((source_name.to_string(), muted));
+        Ok(())
     }
 
     fn ensure_sink_input_unmuted(&self, input_id: u32) -> Result<()> {

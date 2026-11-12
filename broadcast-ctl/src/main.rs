@@ -183,6 +183,8 @@ fn cmd_status(backend: &dyn PipeWireBackend, ironbar: bool, json: bool) -> Resul
             "input_running": health.input_running,
             "output_running": health.output_running,
             "default_source_correct": health.default_source_correct,
+            "input_muted": health.input_muted,
+            "muted_inputs": health.muted_inputs,
             "health": if health.is_ok() { "ok" } else { "degraded" },
             "issues": health.issues,
             "default_route": state.default_route,
@@ -218,6 +220,14 @@ fn cmd_status(backend: &dyn PipeWireBackend, ironbar: bool, json: bool) -> Resul
         println!("Backend:   {}", state.backend);
         println!("Filters:   {filter_status}");
         println!("Health:    {health_str}");
+        println!(
+            "Input muted: {}",
+            if health.input_muted {
+                format!("yes ({})", health.muted_inputs.join(", "))
+            } else {
+                "no".to_string()
+            }
+        );
         println!("Default route: {}", state.default_route);
         println!(
             "Output device: {}",
@@ -515,6 +525,10 @@ fn cmd_fix_routing(backend: &dyn PipeWireBackend) -> Result<()> {
             " ✗"
         }
     );
+    println!(
+        "Hardware input muted:  {}",
+        if health.input_muted { " ✗" } else { " ✓" }
+    );
 
     if health.is_ok() {
         println!("\n✓ Everything looks healthy.");
@@ -537,6 +551,15 @@ fn cmd_fix_routing(backend: &dyn PipeWireBackend) -> Result<()> {
                 }
             }
             Err(e) => println!("  ✗ Failed to set default source: {e}"),
+        }
+    }
+
+    if health.input_muted {
+        for source in &health.muted_inputs {
+            match backend.set_source_mute(source, false) {
+                Ok(()) => println!("  ✓ Unmuted hardware input '{source}'"),
+                Err(e) => println!("  ✗ Failed to unmute '{source}': {e}"),
+            }
         }
     }
 

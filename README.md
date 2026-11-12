@@ -236,6 +236,22 @@ Any bar that can poll a command and trigger click actions works. You need:
 | Toggle | `broadcast-ctl toggle` |
 | Popup GUI | `broadcast-gui --menu` |
 
+## Troubleshooting
+
+### Apps record silence, but the clean mic shows as live and unmuted
+
+The filtered mic can be unmuted while the ALSA device feeding it is muted. The
+filter passes the silence straight through, every UI shows the clean mic as
+fine, and WirePlumber saves the mute per route — so it survives reboots and
+looks like a broken microphone rather than a muted one.
+
+`broadcast-ctl status` reports it as `Input muted: yes (<device>)` and flags it
+under `Issues`; `broadcast-ctl fix-routing` unmutes the device.
+
+Note that a muted hardware input is only invisible while the built-in mic is
+the default source. A muted device that *is* the default is a deliberate choice
+and is not reported.
+
 ## Configuration
 
 State is persisted at `~/.local/state/broadcast/config.json`. You can configure:

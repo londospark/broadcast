@@ -30,6 +30,7 @@ function backendLabel(backend) {
 function healthLabel(status) {
   if (!status) return "Unknown"
   if (!status.active) return "Off"
+  if (status.input_muted) return "Mic muted"
   return status.health === "ok" ? "Healthy" : "Degraded"
 }
 

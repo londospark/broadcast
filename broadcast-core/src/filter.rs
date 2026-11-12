@@ -17,6 +17,11 @@ pub struct FilterHealth {
     pub output_running: bool,
     /// The system default audio source is the clean (filtered) mic.
     pub default_source_correct: bool,
+    /// A muted ALSA capture device is feeding the filter chain, so the clean
+    /// mic passes digital silence through while reading as unmuted.
+    pub input_muted: bool,
+    /// Names of the muted ALSA capture devices behind `input_muted`.
+    pub muted_inputs: Vec<String>,
     /// Human-readable list of detected issues.
     pub issues: Vec<String>,
 }
@@ -41,6 +46,8 @@ pub fn filter_health(backend: &dyn PipeWireBackend, state: &BroadcastState) -> F
                 input_running: false,
                 output_running: false,
                 default_source_correct: false,
+                input_muted: false,
+                muted_inputs: Vec::new(),
                 issues: vec![format!("Failed to query PipeWire: {e}")],
             };
         }
@@ -100,11 +107,33 @@ pub fn filter_health(backend: &dyn PipeWireBackend, state: &BroadcastState) -> F
         ));
     }
 
+    // A muted ALSA device behind an unmuted clean mic is the silent failure
+    // mode: apps record silence, and nothing in the UI shows a mute. Checked
+    // whenever the filtered mic is the default, because that is when the mute
+    // is invisible — a muted hardware mic that is itself the default is a
+    // deliberate, visible choice.
+    let muted_inputs = if default_source_correct {
+        backend
+            .list_sources()
+            .map(|sources| pipewire::muted_alsa_sources(&sources))
+            .unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+    for name in &muted_inputs {
+        issues.push(format!(
+            "Hardware input '{name}' is muted — the filtered mic is passing through silence. \
+             Run: broadcast-ctl fix-routing"
+        ));
+    }
+
     FilterHealth {
         filters_loaded,
         input_running,
         output_running,
         default_source_correct,
+        input_muted: !muted_inputs.is_empty(),
+        muted_inputs,
         issues,
     }
 }
@@ -416,5 +445,46 @@ mod tests {
         assert!(!h.filters_loaded);
         assert!(!h.is_ok());
         assert!(h.issues.len() >= 2); // one per missing node
+    }
+
+    #[test]
+    fn test_filter_health_flags_muted_hardware_input() {
+        let backend = MockBackend::new();
+        *backend.pw_dump_result.borrow_mut() = pw_dump_with_running_nodes();
+        *backend.default_source_name.borrow_mut() = "deepfilter_mic".to_string();
+        *backend.sources.borrow_mut() = vec![
+            json!({ "name": "deepfilter_mic", "mute": false }),
+            json!({ "name": "alsa_input.pci-0000_00_1f.3.analog-stereo", "mute": true }),
+        ];
+        let state = default_state();
+
+        let h = filter_health(&backend, &state);
+        assert!(h.input_muted);
+        assert_eq!(
+            h.muted_inputs,
+            vec!["alsa_input.pci-0000_00_1f.3.analog-stereo".to_string()]
+        );
+        assert!(!h.is_ok());
+        assert!(h.issues.iter().any(|i| i.contains("is muted")));
+    }
+
+    #[test]
+    fn test_filter_health_ignores_muted_input_when_it_is_the_default() {
+        let backend = MockBackend::new();
+        *backend.pw_dump_result.borrow_mut() = pw_dump_with_running_nodes();
+        *backend.default_source_name.borrow_mut() =
+            "alsa_input.pci-0000_00_1f.3.analog-stereo".to_string();
+        *backend.sources.borrow_mut() = vec![json!({
+            "name": "alsa_input.pci-0000_00_1f.3.analog-stereo",
+            "mute": true
+        })];
+        let state = default_state();
+
+        // The default source is already wrong, so the mute is visible to the
+        // user in the usual place. Report the default-source issue only.
+        let h = filter_health(&backend, &state);
+        assert!(!h.input_muted);
+        assert!(!h.default_source_correct);
+        assert_eq!(h.issues.len(), 1);
     }
 }
