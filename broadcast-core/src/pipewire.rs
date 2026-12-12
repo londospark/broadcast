@@ -195,6 +195,20 @@ pub fn muted_alsa_sources(sources: &[serde_json::Value]) -> Vec<String> {
 // ---------------------------------------------------------------------------
 
 /// Search pw-dump JSON objects for a node ID by node.name.
+/// The `object.serial` of the node named `node_name`. pipewire-pulse uses
+/// the serial — not the node id — as a sink's pactl index, so this is what
+/// a sink-input's `sink` field is compared against.
+pub fn find_node_serial_in(objects: &[serde_json::Value], node_name: &str) -> Option<u32> {
+    objects
+        .iter()
+        .filter(|o| o.get("type").and_then(|t| t.as_str()) == Some("PipeWire:Interface:Node"))
+        .filter_map(|o| o.pointer("/info/props").and_then(|p| p.as_object()))
+        .find(|props| props.get("node.name").and_then(|v| v.as_str()) == Some(node_name))
+        .and_then(|props| props.get("object.serial"))
+        .and_then(|v| v.as_u64())
+        .and_then(|serial| u32::try_from(serial).ok())
+}
+
 pub fn find_node_id_in(objects: &[serde_json::Value], node_name: &str) -> Option<u32> {
     for obj in objects {
         if obj.get("type").and_then(|t| t.as_str()) == Some("PipeWire:Interface:Node") {
@@ -285,63 +299,79 @@ pub fn find_sink_index_in(sinks: &[serde_json::Value], node_name: &str) -> Optio
     None
 }
 
-/// Enable or disable Maxine filter configs by moving 50-maxine-*.conf files
-/// between pipewire.conf.d and maxine.saved, then restart PipeWire user services.
-pub fn set_maxine_enabled(enabled: bool) -> Result<()> {
+/// The directories Maxine filter configs move between: PipeWire's
+/// `pipewire.conf.d` (loaded) and broadcast's own `maxine.saved` (parked).
+pub fn maxine_conf_dirs() -> (std::path::PathBuf, std::path::PathBuf) {
+    let home = std::env::var("HOME").unwrap_or_default();
+    let conf_dir = std::path::PathBuf::from(&home).join(".config/pipewire");
+    (
+        conf_dir.join("pipewire.conf.d"),
+        conf_dir.join("maxine.saved"),
+    )
+}
+
+/// True for the config file names broadcast writes for the Maxine backend.
+pub fn is_maxine_conf_name(name: &str) -> bool {
+    name.starts_with("50-maxine-") && name.ends_with(".conf")
+}
+
+/// Move every Maxine config from `from` into `to`, overwriting what is there.
+/// Returns true when at least one file moved.
+fn move_maxine_configs(from: &std::path::Path, to: &std::path::Path) -> Result<bool> {
+    let Ok(entries) = std::fs::read_dir(from) else {
+        return Ok(false);
+    };
+    let mut moved = false;
+    for entry in entries.flatten() {
+        let file_name = entry.file_name();
+        let name = file_name.to_string_lossy();
+        if !is_maxine_conf_name(&name) {
+            continue;
+        }
+        std::fs::create_dir_all(to)?;
+        let src = entry.path();
+        let dst = to.join(name.as_ref());
+        std::fs::rename(&src, &dst)
+            .or_else(|_| std::fs::copy(&src, &dst).and_then(|_| std::fs::remove_file(&src)))
+            .map_err(|e| {
+                anyhow::anyhow!("failed to move {} to {}: {e}", src.display(), dst.display())
+            })?;
+        moved = true;
+    }
+    Ok(moved)
+}
+
+/// Enable or disable the Maxine filter chains by moving the 50-maxine-*.conf
+/// files between pipewire.conf.d and maxine.saved, restarting PipeWire when
+/// that changes what it loads.
+///
+/// Disabling is what releases GPU memory. The LADSPA plugin keeps its
+/// TensorRT engines (and the process's CUDA context) for the lifetime of the
+/// PipeWire daemon — see the effect cache in maxine_ladspa.c — so the only
+/// way to hand that VRAM back is a PipeWire that starts without the Maxine
+/// configs. Disabling therefore also restarts PipeWire when nothing moved
+/// but the running daemon still holds GPU memory, e.g. after an
+/// `install-config` removed the configs without `--apply`.
+///
+/// Returns true when PipeWire was restarted.
+pub fn set_maxine_enabled(enabled: bool) -> Result<bool> {
     if enabled && !crate::is_maxine_available() {
         anyhow::bail!("Maxine plugin not found; install broadcast-maxine-ladspa and models");
     }
 
-    let home = std::env::var("HOME").unwrap_or_default();
-    let conf_dir = std::path::PathBuf::from(&home).join(".config/pipewire");
-    let conf_d = conf_dir.join("pipewire.conf.d");
-    let saved = conf_dir.join("maxine.saved");
-
-    if enabled {
-        std::fs::create_dir_all(&conf_d)?;
-        if let Ok(entries) = std::fs::read_dir(&saved) {
-            for entry in entries.flatten() {
-                let fname = entry.file_name();
-                let name = fname.to_string_lossy();
-                if name.starts_with("50-maxine-") && name.ends_with(".conf") {
-                    let from = entry.path();
-                    let to = conf_d.join(name.as_ref());
-                    let _ = std::fs::rename(&from, &to).or_else(|_| {
-                        std::fs::copy(&from, &to).and_then(|_| std::fs::remove_file(&from))
-                    });
-                }
-            }
-        }
+    let (conf_d, saved) = maxine_conf_dirs();
+    let moved = if enabled {
+        move_maxine_configs(&saved, &conf_d)?
     } else {
-        std::fs::create_dir_all(&saved)?;
-        if let Ok(entries) = std::fs::read_dir(&conf_d) {
-            for entry in entries.flatten() {
-                let fname = entry.file_name();
-                let name = fname.to_string_lossy();
-                if name.starts_with("50-maxine-") && name.ends_with(".conf") {
-                    let from = entry.path();
-                    let to = saved.join(name.as_ref());
-                    let _ = std::fs::rename(&from, &to).or_else(|_| {
-                        std::fs::copy(&from, &to).and_then(|_| std::fs::remove_file(&from))
-                    });
-                }
-            }
-        }
+        move_maxine_configs(&conf_d, &saved)?
+    };
+
+    let stale_gpu_memory = !enabled && pipewire_holds_gpu();
+    if !moved && !stale_gpu_memory {
+        return Ok(false);
     }
 
-    // Best-effort restart
-    let _ = std::process::Command::new("systemctl")
-        .args(["--user", "reset-failed", "pipewire"])
-        .status();
-    let _ = std::process::Command::new("systemctl")
-        .args(["--user", "restart", "pipewire"])
-        .status();
-    let _ = std::process::Command::new("systemctl")
-        .args(["--user", "restart", "pipewire-pulse"])
-        .status();
-    let _ = std::process::Command::new("systemctl")
-        .args(["--user", "restart", "wireplumber"])
-        .status();
+    restart_pipewire();
 
     // WirePlumber re-enumerates ALSA cards asynchronously after restarting, so
     // the hardware sink is briefly absent from `pactl list sinks` right after
@@ -349,7 +379,107 @@ pub fn set_maxine_enabled(enabled: bool) -> Result<()> {
     // sink to exist immediately after this function returns, so wait for it.
     wait_for_hardware_sink();
 
-    Ok(())
+    Ok(true)
+}
+
+/// Restart the PipeWire user services, best-effort.
+pub fn restart_pipewire() {
+    // install-config rewrites PipeWire's systemd drop-in, so pick that up.
+    let _ = std::process::Command::new("systemctl")
+        .args(["--user", "daemon-reload"])
+        .status();
+    // reset-failed every unit, not just pipewire: a few toggles in quick
+    // succession trip systemd's start limit, and WirePlumber is the one that
+    // then stays down, leaving no session manager and no audio routing.
+    for args in [
+        ["--user", "reset-failed", "pipewire"],
+        ["--user", "reset-failed", "pipewire-pulse"],
+        ["--user", "reset-failed", "wireplumber"],
+        ["--user", "restart", "pipewire"],
+        ["--user", "restart", "pipewire-pulse"],
+        ["--user", "restart", "wireplumber"],
+    ] {
+        let _ = std::process::Command::new("systemctl").args(args).status();
+    }
+}
+
+/// PID of the running PipeWire daemon, from systemd.
+fn pipewire_pid() -> Option<u32> {
+    let out = std::process::Command::new("systemctl")
+        .args([
+            "--user",
+            "show",
+            "--property=MainPID",
+            "--value",
+            "pipewire.service",
+        ])
+        .output()
+        .ok()?;
+    let pid: u32 = String::from_utf8_lossy(&out.stdout).trim().parse().ok()?;
+    (pid != 0).then_some(pid)
+}
+
+/// True when the running PipeWire daemon has an NVIDIA device open, i.e. a
+/// CUDA context is alive in it and holding VRAM. Reads /proc rather than
+/// asking nvidia-smi, which can wake a runtime-suspended laptop GPU — this
+/// runs on every `broadcast-ctl off` and `status --json` poll.
+pub fn pipewire_holds_gpu() -> bool {
+    let Some(pid) = pipewire_pid() else {
+        return false;
+    };
+    let Ok(fds) = std::fs::read_dir(format!("/proc/{pid}/fd")) else {
+        return false;
+    };
+    fds.flatten().any(|fd| {
+        std::fs::read_link(fd.path())
+            .map(|target| is_nvidia_device(&target))
+            .unwrap_or(false)
+    })
+}
+
+/// True for the NVIDIA character devices a CUDA context keeps open
+/// (/dev/nvidia0, /dev/nvidiactl, /dev/nvidia-uvm, ...).
+pub fn is_nvidia_device(path: &std::path::Path) -> bool {
+    path.to_str().is_some_and(|p| p.starts_with("/dev/nvidia"))
+}
+
+/// GPU memory in MiB that the running PipeWire daemon holds, per nvidia-smi.
+/// `Some(0)` when it has no NVIDIA device open (nvidia-smi isn't run then);
+/// `None` when the amount can't be determined.
+pub fn pipewire_gpu_memory_mib() -> Option<u64> {
+    if !pipewire_holds_gpu() {
+        return Some(0);
+    }
+    let pid = pipewire_pid()?;
+    let out = std::process::Command::new("nvidia-smi")
+        .args([
+            "--query-compute-apps=pid,used_memory",
+            "--format=csv,noheader,nounits",
+        ])
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    Some(gpu_memory_for_pid(
+        &String::from_utf8_lossy(&out.stdout),
+        pid,
+    ))
+}
+
+/// Sum the `used_memory` column of `nvidia-smi --query-compute-apps=pid,used_memory
+/// --format=csv,noheader,nounits` output for one PID (one row per GPU).
+pub fn gpu_memory_for_pid(nvidia_smi_csv: &str, pid: u32) -> u64 {
+    nvidia_smi_csv
+        .lines()
+        .filter_map(|line| {
+            let (row_pid, mem) = line.split_once(',')?;
+            if row_pid.trim().parse::<u32>().ok()? != pid {
+                return None;
+            }
+            mem.trim().parse::<u64>().ok()
+        })
+        .sum()
 }
 
 /// Poll `pactl` for a real (non-filter, non-virtual) hardware sink, briefly,
@@ -357,7 +487,7 @@ pub fn set_maxine_enabled(enabled: bool) -> Result<()> {
 /// ALSA cards haven't been re-enumerated yet. Best-effort: gives up silently
 /// after the timeout so callers still get their normal "not found" error
 /// instead of hanging indefinitely.
-fn wait_for_hardware_sink() {
+pub fn wait_for_hardware_sink() {
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(8);
     loop {
         let sinks = RealBackend.list_sinks().unwrap_or_default();
@@ -418,6 +548,54 @@ mod tests {
     use super::*;
     use serde_json::json;
 
+    // ── gpu_memory_for_pid ─────────────────────────────────────────────
+
+    #[test]
+    fn test_gpu_memory_for_pid_matches_only_that_pid() {
+        let csv = "1551304, 235\n2242542, 148\n2246263, 130\n";
+        assert_eq!(gpu_memory_for_pid(csv, 2242542), 148);
+        assert_eq!(gpu_memory_for_pid(csv, 42), 0);
+    }
+
+    #[test]
+    fn test_gpu_memory_for_pid_sums_across_gpus() {
+        assert_eq!(gpu_memory_for_pid("7, 100\n7, 50\n", 7), 150);
+    }
+
+    #[test]
+    fn test_gpu_memory_for_pid_ignores_unparseable_rows() {
+        assert_eq!(gpu_memory_for_pid("7, [N/A]\nnot a row\n\n", 7), 0);
+    }
+
+    #[test]
+    fn test_is_nvidia_device() {
+        use std::path::Path;
+        assert!(is_nvidia_device(Path::new("/dev/nvidia0")));
+        assert!(is_nvidia_device(Path::new("/dev/nvidia-uvm")));
+        assert!(!is_nvidia_device(Path::new("/dev/snd/pcmC0D0c")));
+        assert!(!is_nvidia_device(Path::new("socket:[12345]")));
+    }
+
+    // ── move_maxine_configs ────────────────────────────────────────────
+
+    #[test]
+    fn test_move_maxine_configs_moves_only_maxine_files() {
+        let root = std::env::temp_dir().join(format!("broadcast_move_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let (from, to) = (root.join("conf.d"), root.join("saved"));
+        std::fs::create_dir_all(&from).unwrap();
+        std::fs::write(from.join("50-maxine-input.conf"), "in").unwrap();
+        std::fs::write(from.join("maxine-env.conf"), "env").unwrap();
+
+        assert!(move_maxine_configs(&from, &to).unwrap());
+        assert!(to.join("50-maxine-input.conf").exists());
+        assert!(!from.join("50-maxine-input.conf").exists());
+        assert!(from.join("maxine-env.conf").exists());
+        // Nothing left to move the second time round.
+        assert!(!move_maxine_configs(&from, &to).unwrap());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
     // ── normalize_binary ───────────────────────────────────────────────
 
     #[test]
@@ -433,6 +611,26 @@ mod tests {
     #[test]
     fn test_normalize_binary_plain() {
         assert_eq!(normalize_binary("spotify"), "spotify");
+    }
+
+    // ── find_node_serial_in ────────────────────────────────────────────
+
+    #[test]
+    fn test_find_node_serial_in_uses_serial_not_id() {
+        // Real pairs seen live: node id 58, serial (= pactl index) 75.
+        let objects = vec![json!({
+            "id": 58,
+            "type": "PipeWire:Interface:Node",
+            "info": { "props": {
+                "node.name": "alsa_output.pci-0000_00_1f.3.analog-stereo",
+                "object.serial": 75
+            } }
+        })];
+        assert_eq!(
+            find_node_serial_in(&objects, "alsa_output.pci-0000_00_1f.3.analog-stereo"),
+            Some(75)
+        );
+        assert_eq!(find_node_serial_in(&objects, "missing"), None);
     }
 
     // ── find_node_id_in ────────────────────────────────────────────────

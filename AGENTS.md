@@ -245,12 +245,24 @@ every push; a push missing `.SRCINFO` in the same commit is rejected.
   whichever one a directory scan happens to find first when several are
   bundled together. A manually-set `NVAFX_SM` in the environment always
   wins over the auto-detected value.
-- **Blackwell `dereverb_denoiser`**: `NvAFX_CreateEffect` returns status 6
-  (`EFFECT_NOT_AVAILABLE`) on the reference dev machine's SM 120 GPU. The
-  candidate is skipped automatically when the detected SM is 120 (from
-  `NVAFX_SM`, or the `.../sm_<N>/` model path) unless
-  `NVAFX_EFFECT=dereverb_denoiser` explicitly forces it. It stays in the
-  build and bundle for other architectures — don't remove it.
+- **`dereverb_denoiser` status 6 is a loader-path bug, not a GPU limit.**
+  `NvAFX_CreateEffect` loads a feature's `.so` by name and returns status 6
+  (`EFFECT_NOT_AVAILABLE`) when that feature's `lib/` isn't on
+  `LD_LIBRARY_PATH`. Every feature's `lib/` must be in the env script
+  `install-config` writes (`MAXINE_ENV_SCRIPT`, pinned by a unit test).
+  Verified on SM 89 (RTX 4070 Laptop) and SM 120 (RTX 5080): status 6
+  without the dir, loads with it. The old SM 120 skip has been removed.
+- **Stereo = one two-stream handle.** The output chain loads one handle
+  with `NVAFX_PARAM_NUM_STREAMS = 2`. `NvAFX_Run` takes the streams packed
+  back to back in one buffer per channel (stream *i* at `i * frame`, as in
+  the SDK's `effects_delayed_streams_demo`), with `num_channels` still 1.
+  The output is bit-identical to two one-stream handles and uses less
+  VRAM. `tests/plugin_gpu.rs` pins this; it needs a GPU, so it's
+  `#[ignore]`d in CI.
+- **Building the plugin locally** needs the full SDK (headers; the runtime
+  bundle has none) plus `ladspa.h` (Arch: `ladspa`). The full SDK lives
+  in `~/.local/share/nvidia-maxine-sdk/Audio_Effects_SDK-v2.1.0` on the
+  dev machines: `NVAFX_SDK=<that> cargo build --release -p broadcast-maxine-ladspa`.
 - **Maxine effect cache**: `maxine_ladspa.c` keeps loaded `NvAFX_Handle`s
   alive for the process lifetime and reuses them across graph activations,
   because PipeWire's filter-graph destroys and re-instantiates LADSPA nodes
@@ -259,6 +271,18 @@ every push; a push missing `.SRCINFO` in the same commit is rejected.
   playback starts. The cache is torn down by an `atexit` handler that is
   registered after the SDK's own; without that ordering libnvinfer
   segfaults at process exit.
+- **Unloading Maxine = restarting PipeWire.** Because of that cache (and
+  the CUDA context it keeps), the model's VRAM — ~650 MiB for the mic
+  chain, ~1.1 GB with mic and output both used (SM 89, dereverb_denoiser)
+  — only goes back when the PipeWire daemon
+  exits. `pipewire::set_maxine_enabled(false)` parks the 50-maxine-*.conf
+  files in `~/.config/pipewire/maxine.saved` and restarts PipeWire whenever
+  broadcast is off or on another backend. It also restarts when nothing
+  moved but the daemon still has `/dev/nvidia*` open. Never write Maxine
+  configs into `pipewire.conf.d` while broadcast is off:
+  `write_maxine_configs(_, load=false)` parks them instead. Detect GPU use
+  via `/proc/<pid>/fd`, not `nvidia-smi`: the bar polls `status --json`
+  every 5 s, and `nvidia-smi` wakes a runtime-suspended laptop dGPU.
 
 ## General conventions
 

@@ -4,7 +4,7 @@ use serde_json::Value;
 
 use crate::backend::PipeWireBackend;
 use crate::pipewire;
-use crate::state::BroadcastState;
+use crate::state::{Backend, BroadcastState};
 
 /// Health report for the broadcast filter chains.
 #[derive(Debug, Clone, Serialize)]
@@ -57,7 +57,10 @@ pub fn filter_health(backend: &dyn PipeWireBackend, state: &BroadcastState) -> F
     let output_id = pipewire::find_node_id_in(&objects, &state.nodes.output_sink);
 
     let filters_loaded = input_id.is_some() && output_id.is_some();
-    if !filters_loaded {
+    // Maxine is unloaded while off (that's what frees its VRAM), so missing
+    // nodes then are expected, not a fault. DeepFilterNet stays loaded.
+    let expect_loaded = state.active || state.backend == Backend::DeepFilter;
+    if !filters_loaded && expect_loaded {
         if input_id.is_none() {
             issues.push(format!(
                 "Input filter node '{}' not found — check PipeWire filter chain config",
@@ -88,7 +91,9 @@ pub fn filter_health(backend: &dyn PipeWireBackend, state: &BroadcastState) -> F
         // Only flag it as an error if the node is missing entirely (handled above).
     }
 
-    // Check that the default source is the clean mic
+    // Check that the default source is the clean mic. Only while on: off
+    // bypasses the filter, and "fixing" the default to a Maxine mic that is
+    // unloaded would point apps at a source that doesn't exist.
     let expected_source = &state.nodes.input_capture.replace("capture.", "");
     let default_source_correct = match backend.get_default_source() {
         Ok(source) => {
@@ -97,7 +102,7 @@ pub fn filter_health(backend: &dyn PipeWireBackend, state: &BroadcastState) -> F
         }
         Err(_) => false,
     };
-    if !default_source_correct {
+    if !default_source_correct && state.active {
         let current = backend
             .get_default_source()
             .unwrap_or_else(|_| "(unknown)".to_string());
@@ -165,92 +170,109 @@ fn check_node_running(objects: &[Value], node_name: &str) -> bool {
     false
 }
 
-/// Set the DeepFilterNet attenuation on a filter chain node found in `objects`.
-/// 0.0 = passthrough (no filtering), 100.0 = full suppression.
-pub fn set_attenuation(
+/// Filter-chain control that DeepFilterNet's on/off is driven by: the
+/// attenuation limit, where 0 dB passes audio through untouched and 100 dB
+/// allows full suppression. Named `<graph node>:<LADSPA port>`, the form
+/// filter-chain's Props `params` expects — see the configs install-config
+/// writes.
+pub const DEEPFILTER_CONTROL: &str = "deepfilter:Attenuation Limit (dB)";
+
+/// Filter-chain control for the Maxine denoiser's wet/dry mix, 0.0–1.0.
+pub const MAXINE_CONTROL: &str = "maxine_denoiser:Intensity";
+
+/// The Props pod that sets one filter-chain control. A bare value with no
+/// control name (what this used to send) is silently ignored by PipeWire.
+pub fn control_param(control: &str, value: f64) -> String {
+    let control = control.replace('\\', "\\\\").replace('"', "\\\"");
+    // `{:?}` keeps the decimal point (1.0, not 1) so pw-cli sends a Float,
+    // the type a LADSPA control port is.
+    format!(r#"{{ params = [ "{control}" {value:?} ] }}"#)
+}
+
+/// Set a filter-chain control on the node named `node_name` in `objects`.
+/// Returns false, without error, when no such node exists — e.g. right after
+/// a PipeWire restart, or while the Maxine chains are unloaded.
+pub fn set_control(
     backend: &dyn PipeWireBackend,
     objects: &[Value],
     node_name: &str,
-    attenuation: f64,
-) -> Result<()> {
-    for obj in objects {
-        if obj.get("type").and_then(|t| t.as_str()) != Some("PipeWire:Interface:Node") {
-            continue;
-        }
-        let props = match obj.pointer("/info/props").and_then(|p| p.as_object()) {
-            Some(p) => p,
-            None => continue,
-        };
-        let name = props
-            .get("node.name")
-            .and_then(|v| v.as_str())
-            .unwrap_or("");
-
-        if name != node_name {
-            continue;
-        }
-
-        let id = obj.get("id").and_then(|v| v.as_u64()).unwrap_or(0);
-        if id == 0 {
-            continue;
-        }
-
-        let param = format!(
-            r#"{{ "Spa:Pod:Object:Param:Props" = {{ "params" = [ "Spa:Float" {} ] }} }}"#,
-            attenuation
-        );
-        backend.set_param(id, "Props", &param)?;
-
-        return Ok(());
-    }
-    Ok(())
+    control: &str,
+    value: f64,
+) -> Result<bool> {
+    let Some(id) = pipewire::find_node_id_in(objects, node_name) else {
+        return Ok(false);
+    };
+    backend.set_param(u64::from(id), "Props", &control_param(control, value))?;
+    Ok(true)
 }
 
-/// Set attenuation on both input and output filters using configured node names.
+/// Turn filtering on or off for the configured backend.
+///
+/// Maxine is loaded only while broadcast is on *and* using Maxine; every
+/// other combination unloads it, which restarts PipeWire so the GPU memory
+/// the model holds is released (see `pipewire::set_maxine_enabled`). That
+/// happens first, because a restart renumbers every node.
+///
+/// DeepFilterNet stays loaded either way and is switched through its
+/// attenuation control on the mic chain. Its output side is a plain
+/// loopback with no control; bypassing it is routing's job.
 pub fn set_filter_active(
     backend: &dyn PipeWireBackend,
     state: &BroadcastState,
     active: bool,
 ) -> Result<()> {
-    #[cfg(not(test))]
-    // Ensure Maxine configs are enabled/disabled when using the Maxine backend.
-    // Enabling/disabling may restart PipeWire, so do this before manipulating node params.
-    {
-        if state.backend == crate::state::Backend::Maxine {
-            crate::pipewire::set_maxine_enabled(active)?;
-        } else {
-            // Best-effort: disable any Maxine configs when not using Maxine
-            let _ = crate::pipewire::set_maxine_enabled(false);
-        }
+    let want_maxine = active && state.backend == Backend::Maxine;
+    if want_maxine {
+        backend.set_maxine_enabled(true)?;
+    } else if let Err(e) = backend.set_maxine_enabled(false) {
+        eprintln!("⚠  Could not unload the Maxine filter chains: {e}");
     }
 
     let objects = backend.pw_dump()?;
-    let attenuation = if active { 100.0 } else { 0.0 };
-    // It's possible the nodes aren't immediately present after a restart; set_attenuation
-    // will silently do nothing if the node isn't found.
-    set_attenuation(backend, &objects, &state.nodes.input_capture, attenuation)?;
-    set_attenuation(backend, &objects, &state.nodes.output_sink, attenuation)?;
+    match state.backend {
+        Backend::DeepFilter => {
+            let limit = if active { 100.0 } else { 0.0 };
+            set_control(
+                backend,
+                &objects,
+                &state.nodes.input_capture,
+                DEEPFILTER_CONTROL,
+                limit,
+            )?;
+        }
+        // Off means unloaded, so there is nothing left to set.
+        Backend::Maxine if active => {
+            apply_maxine_intensity_in(backend, &objects, state)?;
+        }
+        Backend::Maxine => {}
+    }
     Ok(())
 }
 
-/// Set just the input (mic) filter attenuation.
-pub fn set_input_attenuation(
+/// Push `state.maxine_intensity` to the running Maxine chains, so a change
+/// takes effect immediately instead of on the next PipeWire restart.
+/// Returns how many chains were updated (0 when they aren't loaded).
+pub fn apply_maxine_intensity(
     backend: &dyn PipeWireBackend,
     state: &BroadcastState,
-    attenuation: f64,
-) -> Result<()> {
+) -> Result<u32> {
     let objects = backend.pw_dump()?;
-    set_attenuation(backend, &objects, &state.nodes.input_capture, attenuation)
+    apply_maxine_intensity_in(backend, &objects, state)
 }
 
-/// Set just the output (speaker) filter attenuation.
-pub fn set_output_attenuation(
+fn apply_maxine_intensity_in(
     backend: &dyn PipeWireBackend,
+    objects: &[Value],
     state: &BroadcastState,
-    attenuation: f64,
-) -> Result<()> {
-    let objects = backend.pw_dump()?;
-    set_attenuation(backend, &objects, &state.nodes.output_sink, attenuation)
+) -> Result<u32> {
+    let value = f64::from(state.maxine_intensity.clamp(0.0, 1.0));
+    let mut updated = 0;
+    for node in [&state.nodes.input_capture, &state.nodes.output_sink] {
+        if set_control(backend, objects, node, MAXINE_CONTROL, value)? {
+            updated += 1;
+        }
+    }
+    Ok(updated)
 }
 
 /// Check if the filter chain nodes exist in PipeWire.
@@ -286,46 +308,172 @@ mod tests {
         ]
     }
 
+    fn maxine_state(active: bool, intensity: f32) -> BroadcastState {
+        let mut s = default_state();
+        s.set_backend(Backend::Maxine);
+        s.active = active;
+        s.maxine_intensity = intensity;
+        s
+    }
+
+    fn pw_dump_with_maxine_nodes() -> Vec<serde_json::Value> {
+        vec![
+            json!({
+                "id": 50,
+                "type": "PipeWire:Interface:Node",
+                "info": { "props": { "node.name": "capture.maxine_mic" } }
+            }),
+            json!({
+                "id": 51,
+                "type": "PipeWire:Interface:Node",
+                "info": { "props": { "node.name": "broadcast_maxine_sink" } }
+            }),
+        ]
+    }
+
+    // ── control_param ─────────────────────────────────────────────────
+
     #[test]
-    fn test_set_filter_active_on() {
-        let backend = MockBackend::new();
-        *backend.pw_dump_result.borrow_mut() = pw_dump_with_both_nodes();
-        let state = default_state();
-
-        set_filter_active(&backend, &state, true).unwrap();
-
-        let params = backend.set_params.borrow();
-        assert_eq!(params.len(), 2);
-        // Both should have attenuation 100.0
-        assert!(params[0].2.contains("100"));
-        assert!(params[1].2.contains("100"));
-        // Node IDs should be 42 (input) and 43 (output)
-        assert_eq!(params[0].0, 42);
-        assert_eq!(params[1].0, 43);
+    fn test_control_param_names_the_control() {
+        // The regression: the pod used to carry "Spa:Float" where the control
+        // name belongs, which PipeWire ignores without an error.
+        assert_eq!(
+            control_param(DEEPFILTER_CONTROL, 100.0),
+            r#"{ params = [ "deepfilter:Attenuation Limit (dB)" 100.0 ] }"#
+        );
+        assert_eq!(
+            control_param(MAXINE_CONTROL, 0.5),
+            r#"{ params = [ "maxine_denoiser:Intensity" 0.5 ] }"#
+        );
     }
 
     #[test]
-    fn test_set_filter_active_off() {
+    fn test_control_param_escapes_quotes() {
+        assert_eq!(
+            control_param(r#"a"b\c"#, 1.0),
+            r#"{ params = [ "a\"b\\c" 1.0 ] }"#
+        );
+    }
+
+    // ── set_filter_active: DeepFilter ─────────────────────────────────
+
+    #[test]
+    fn test_set_filter_active_deepfilter_on_sets_full_attenuation_on_mic() {
         let backend = MockBackend::new();
         *backend.pw_dump_result.borrow_mut() = pw_dump_with_both_nodes();
-        let state = default_state();
 
-        set_filter_active(&backend, &state, false).unwrap();
+        set_filter_active(&backend, &default_state(), true).unwrap();
 
-        let params = backend.set_params.borrow();
-        assert_eq!(params.len(), 2);
-        assert!(params[0].2.contains("0"));
-        assert!(params[1].2.contains("0"));
+        // Only the mic chain has a control; the output side is a loopback.
+        assert_eq!(
+            *backend.set_params.borrow(),
+            vec![(42, "Props".into(), control_param(DEEPFILTER_CONTROL, 100.0))]
+        );
     }
 
     #[test]
-    fn test_set_attenuation_node_not_found() {
+    fn test_set_filter_active_deepfilter_off_passes_mic_through() {
         let backend = MockBackend::new();
-        // Empty pw-dump — no nodes exist
-        *backend.pw_dump_result.borrow_mut() = vec![];
+        *backend.pw_dump_result.borrow_mut() = pw_dump_with_both_nodes();
 
-        // Should succeed without error, just not call set_param
-        set_attenuation(&backend, &[], "nonexistent_node", 50.0).unwrap();
+        set_filter_active(&backend, &default_state(), false).unwrap();
+
+        assert_eq!(
+            *backend.set_params.borrow(),
+            vec![(42, "Props".into(), control_param(DEEPFILTER_CONTROL, 0.0))]
+        );
+    }
+
+    #[test]
+    fn test_set_filter_active_deepfilter_unloads_maxine_either_way() {
+        for active in [true, false] {
+            let backend = MockBackend::new();
+            *backend.pw_dump_result.borrow_mut() = pw_dump_with_both_nodes();
+            set_filter_active(&backend, &default_state(), active).unwrap();
+            assert_eq!(*backend.maxine_enabled_calls.borrow(), vec![false]);
+        }
+    }
+
+    #[test]
+    fn test_set_filter_active_tolerates_failed_maxine_unload() {
+        // Turning off must still go through (and bypass routing must still
+        // run in the caller) even if moving the Maxine configs failed.
+        let backend = MockBackend::new();
+        *backend.pw_dump_result.borrow_mut() = pw_dump_with_both_nodes();
+        *backend.maxine_enable_error.borrow_mut() = Some("read-only fs".into());
+
+        set_filter_active(&backend, &default_state(), false).unwrap();
+        assert_eq!(backend.set_params.borrow().len(), 1);
+    }
+
+    // ── set_filter_active: Maxine ─────────────────────────────────────
+
+    #[test]
+    fn test_set_filter_active_maxine_on_loads_and_applies_intensity() {
+        let backend = MockBackend::new();
+        *backend.pw_dump_result.borrow_mut() = pw_dump_with_maxine_nodes();
+
+        set_filter_active(&backend, &maxine_state(true, 0.25), true).unwrap();
+
+        assert_eq!(*backend.maxine_enabled_calls.borrow(), vec![true]);
+        let expected = control_param(MAXINE_CONTROL, 0.25);
+        assert_eq!(
+            *backend.set_params.borrow(),
+            vec![
+                (50, "Props".into(), expected.clone()),
+                (51, "Props".into(), expected)
+            ]
+        );
+    }
+
+    #[test]
+    fn test_set_filter_active_maxine_off_unloads_and_sets_nothing() {
+        let backend = MockBackend::new();
+        *backend.pw_dump_result.borrow_mut() = pw_dump_with_maxine_nodes();
+
+        set_filter_active(&backend, &maxine_state(false, 1.0), false).unwrap();
+
+        assert_eq!(*backend.maxine_enabled_calls.borrow(), vec![false]);
+        assert!(backend.set_params.borrow().is_empty());
+    }
+
+    #[test]
+    fn test_set_filter_active_maxine_on_propagates_load_failure() {
+        let backend = MockBackend::new();
+        *backend.maxine_enable_error.borrow_mut() = Some("plugin not found".into());
+
+        let err = set_filter_active(&backend, &maxine_state(true, 1.0), true).unwrap_err();
+        assert!(err.to_string().contains("plugin not found"));
+    }
+
+    // ── apply_maxine_intensity ────────────────────────────────────────
+
+    #[test]
+    fn test_apply_maxine_intensity_updates_both_chains() {
+        let backend = MockBackend::new();
+        *backend.pw_dump_result.borrow_mut() = pw_dump_with_maxine_nodes();
+
+        let n = apply_maxine_intensity(&backend, &maxine_state(true, 0.6)).unwrap();
+        assert_eq!(n, 2);
+        assert!(backend
+            .set_params
+            .borrow()
+            .iter()
+            .all(|(_, _, v)| v.contains("maxine_denoiser:Intensity")));
+    }
+
+    #[test]
+    fn test_apply_maxine_intensity_when_unloaded_is_a_no_op() {
+        let backend = MockBackend::new();
+        let n = apply_maxine_intensity(&backend, &maxine_state(false, 0.6)).unwrap();
+        assert_eq!(n, 0);
+        assert!(backend.set_params.borrow().is_empty());
+    }
+
+    #[test]
+    fn test_set_control_node_not_found() {
+        let backend = MockBackend::new();
+        assert!(!set_control(&backend, &[], "nonexistent_node", MAXINE_CONTROL, 0.5).unwrap());
         assert!(backend.set_params.borrow().is_empty());
     }
 
@@ -486,5 +634,42 @@ mod tests {
         assert!(!h.input_muted);
         assert!(!h.default_source_correct);
         assert_eq!(h.issues.len(), 1);
+    }
+
+    #[test]
+    fn test_filter_health_maxine_off_is_healthy_with_chains_unloaded() {
+        // Off unloads Maxine on purpose; the Omarchy panel must not show red
+        // issues (or offer "fix-routing") for that.
+        let backend = MockBackend::new();
+        *backend.default_source_name.borrow_mut() = "alsa_input.hw".to_string();
+        let mut state = default_state();
+        state.set_backend(Backend::Maxine);
+        state.active = false;
+
+        let h = filter_health(&backend, &state);
+        assert!(!h.filters_loaded);
+        assert!(h.is_ok(), "unexpected issues: {:?}", h.issues);
+    }
+
+    #[test]
+    fn test_filter_health_maxine_on_with_chains_missing_is_an_issue() {
+        let backend = MockBackend::new();
+        *backend.default_source_name.borrow_mut() = "maxine_mic".to_string();
+        let mut state = default_state();
+        state.set_backend(Backend::Maxine);
+
+        let h = filter_health(&backend, &state);
+        assert_eq!(h.issues.len(), 2, "{:?}", h.issues);
+    }
+
+    #[test]
+    fn test_filter_health_deepfilter_off_still_expects_chains() {
+        let backend = MockBackend::new();
+        let mut state = default_state();
+        state.active = false;
+
+        let h = filter_health(&backend, &state);
+        assert!(h.issues.iter().all(|i| i.contains("not found")));
+        assert_eq!(h.issues.len(), 2);
     }
 }

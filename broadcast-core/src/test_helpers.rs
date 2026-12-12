@@ -27,6 +27,10 @@ pub struct MockBackend {
     pub set_default_sources: RefCell<Vec<String>>,
     /// Tracks (source_name, muted) for each set_source_mute call.
     pub source_mutes: RefCell<Vec<(String, bool)>>,
+    /// Tracks the `enabled` argument of each set_maxine_enabled call.
+    pub maxine_enabled_calls: RefCell<Vec<bool>>,
+    /// When set, set_maxine_enabled fails with this message.
+    pub maxine_enable_error: RefCell<Option<String>>,
 }
 
 impl MockBackend {
@@ -98,5 +102,13 @@ impl PipeWireBackend for MockBackend {
     fn ensure_sink_input_unmuted(&self, input_id: u32) -> Result<()> {
         self.unmuted_inputs.borrow_mut().push(input_id);
         Ok(())
+    }
+
+    fn set_maxine_enabled(&self, enabled: bool) -> Result<bool> {
+        self.maxine_enabled_calls.borrow_mut().push(enabled);
+        match self.maxine_enable_error.borrow().as_ref() {
+            Some(msg) => anyhow::bail!("{msg}"),
+            None => Ok(true),
+        }
     }
 }

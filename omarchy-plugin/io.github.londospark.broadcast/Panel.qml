@@ -4,6 +4,7 @@ import Quickshell
 import Quickshell.Io
 import qs.Ui
 import qs.Commons
+import qs.Commons as Commons
 import "Model.js" as Model
 
 Panel {
@@ -238,7 +239,7 @@ Panel {
             ButtonGroup {
               width: parent.width
               foreground: root.barForeground
-              accent: Color.accent
+              accent: Commons.Color.accent
               fontFamily: root.bar ? root.bar.fontFamily : Style.font.family
               value: root.backendValue
               options: [
@@ -333,7 +334,7 @@ Panel {
                 text: "Fix routing"
                 bordered: true
                 foreground: root.barForeground
-                accent: Color.accent
+                accent: Commons.Color.accent
                 fontFamily: root.bar ? root.bar.fontFamily : Style.font.family
                 fontSize: Style.font.caption
                 anchors.right: parent.right
@@ -412,8 +413,8 @@ Panel {
                 height: implicitHeight
                 showLabel: false
                 foreground: root.barForeground
-                background: Color.popups.background
-                accent: Color.accent
+                background: Commons.Color.popups.background
+                accent: Commons.Color.accent
                 fontFamily: root.bar ? root.bar.fontFamily : Style.font.family
                 options: root.deviceOptions(root.devices.output)
                 value: (root.status && root.status.preferred_output_sink) || "auto"
@@ -439,8 +440,8 @@ Panel {
                 height: implicitHeight
                 showLabel: false
                 foreground: root.barForeground
-                background: Color.popups.background
-                accent: Color.accent
+                background: Commons.Color.popups.background
+                accent: Commons.Color.accent
                 fontFamily: root.bar ? root.bar.fontFamily : Style.font.family
                 options: root.deviceOptions(root.devices.input)
                 value: (root.status && root.status.preferred_input_source) || "auto"
@@ -485,7 +486,7 @@ Panel {
                 required property var modelData
                 width: panelColumn.width
                 foreground: root.barForeground
-                fill: Style.hoverFillFor(root.barForeground, Color.accent)
+                fill: Style.hoverFillFor(root.barForeground, Commons.Color.accent)
                 implicitHeight: appInner.implicitHeight + Style.spacing.lg
 
                 Row {
@@ -513,8 +514,11 @@ Panel {
                     foreground: root.barForeground
                     onToggled: {
                       var next = appRow.modelData.route === "filtered" ? "direct" : "filtered"
+                      // Some streams report no binary; broadcast keys those
+                      // routes on the client name, which `apps --json`
+                      // reports as `name`. Never send an empty app name.
                       root.runActions(
-                        [["broadcast-ctl", "route", appRow.modelData.binary, next]],
+                        [["broadcast-ctl", "route", appRow.modelData.binary || appRow.modelData.name, next]],
                         (appRow.modelData.name || appRow.modelData.binary) + (next === "filtered" ? " → filtered" : " → direct")
                       )
                     }

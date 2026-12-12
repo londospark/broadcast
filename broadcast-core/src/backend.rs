@@ -40,6 +40,9 @@ pub trait PipeWireBackend {
     fn list_sources(&self) -> Result<Vec<serde_json::Value>>;
     /// Ensure a sink-input is unmuted and at full volume.
     fn ensure_sink_input_unmuted(&self, input_id: u32) -> Result<()>;
+    /// Load or unload the Maxine filter chains; returns true when PipeWire
+    /// was restarted. See `pipewire::set_maxine_enabled`.
+    fn set_maxine_enabled(&self, enabled: bool) -> Result<bool>;
 }
 
 /// Real implementation that shells out to pw-dump, pactl, pw-cli, wpctl.
@@ -89,10 +92,19 @@ impl PipeWireBackend for RealBackend {
     }
 
     fn set_param(&self, node_id: u64, param_type: &str, param_value: &str) -> Result<()> {
-        Command::new("pw-cli")
+        let output = Command::new("pw-cli")
             .args(["set-param", &node_id.to_string(), param_type, param_value])
             .output()
             .context("Failed to run pw-cli set-param")?;
+        // pw-cli reports a rejected param on stderr and still exits 0 for
+        // some failures, so check both.
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        if !output.status.success() || stderr.contains("Error") {
+            anyhow::bail!(
+                "pw-cli set-param {node_id} {param_type} failed: {}",
+                stderr.trim()
+            );
+        }
         Ok(())
     }
 
@@ -173,5 +185,9 @@ impl PipeWireBackend for RealBackend {
             .status()
             .context("Failed to set sink-input volume")?;
         Ok(())
+    }
+
+    fn set_maxine_enabled(&self, enabled: bool) -> Result<bool> {
+        pipewire::set_maxine_enabled(enabled)
     }
 }

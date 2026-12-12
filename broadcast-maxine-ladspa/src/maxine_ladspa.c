@@ -22,11 +22,12 @@
  *                     room echo removal — closer to NVIDIA Broadcast's
  *                     Windows defaults). Auto-selects dereverb_denoiser when
  *                     that feature package was downloaded and its model is
- *                     found, except on SM 120 (Blackwell) where it is known
- *                     to fail NvAFX_CreateEffect with status 6. Set to
- *                     "denoiser" to force plain denoising, or to
- *                     "dereverb_denoiser" to force the dereverb attempt even
- *                     on Blackwell.
+ *                     found; set to "denoiser" to force plain denoising.
+ *
+ * Every feature's lib/ directory must be on LD_LIBRARY_PATH: the SDK loads
+ * a feature's .so by name inside NvAFX_CreateEffect and reports status 6
+ * (EFFECT_NOT_AVAILABLE) when it can't. That — not the GPU — is why
+ * dereverb_denoiser used to fail (verified on SM 89 and SM 120).
  */
 
 #define _GNU_SOURCE
@@ -99,9 +100,12 @@ static pthread_mutex_t g_trt_load_mutex = PTHREAD_MUTEX_INITIALIZER;
 
 /* ── Instance data ───────────────────────────────────────────────────── */
 
-/* Ring buffer capacity: must hold at least one PipeWire quantum (typically 1024)
- * plus one extra Maxine frame (480), with headroom. 8 × 480 = 3840 samples. */
-#define RING_SIZE (480 * 8)
+/* Ring buffer capacity: must hold one whole PipeWire quantum plus a Maxine
+ * frame (480) of carry-over. Quanta are usually 1024 but can be raised to
+ * PipeWire's default max-quantum of 8192, which the old 3840-sample ring
+ * overran — corrupting audio. 20 × 480 = 9600 ≥ 8192 + 480. run() falls
+ * back to passthrough for anything larger rather than overrun. */
+#define RING_SIZE (480 * 20)
 
 /* One (model path, effect) pair to try loading. effect_version is 0 (leave
  * at the SDK default) or a version number to request explicitly via
@@ -117,8 +121,13 @@ typedef struct {
 #define MAX_CANDIDATES 3
 
 typedef struct {
+    /* One handle for both channels: the stereo variant loads it with
+     * NVAFX_PARAM_NUM_STREAMS = 2 and runs L and R as two streams of one
+     * engine. Two single-stream handles cost ~600 MiB more VRAM for
+     * bit-identical output (measured on SM 89). */
     NvAFX_Handle    effect;
-    NvAFX_Handle    effect_r;   /* right channel for stereo */
+    int             streams;    /* streams `effect` was loaded with; 1 for a
+                                   stereo instance falling back to L→R copy */
     int             is_stereo;
     int             initialized; /* lazy-init guard */
     /* Ordered, most-preferred-first list of (model, effect) candidates.
@@ -134,11 +143,10 @@ typedef struct {
     LADSPA_Data    *port_out_l;
     LADSPA_Data    *port_out_r;
     LADSPA_Data    *port_intensity;
-    /* Scratch buffers (exactly NUM_SAMPLES_MONO) for NvAFX_Run */
-    float          *in_buf_l;
-    float          *in_buf_r;
-    float          *out_buf_l;
-    float          *out_buf_r;
+    /* NvAFX_Run scratch: one frame per stream, packed back to back (stream i
+     * at i * NUM_SAMPLES_MONO) — the SDK's multi-stream layout. */
+    float          *in_buf;
+    float          *out_buf;
     /* Ring buffers: decouple PipeWire quantum from Maxine's 480-sample frame.
      * Without these, any quantum that isn't a multiple of 480 leaves a leftover
      * tail that is either copied raw (causes robotic artefacts due to model state
@@ -169,11 +177,13 @@ typedef struct {
  * model again. `in_use` stops one handle being shared by two live chains
  * (the mono mic chain and the stereo output chain can run simultaneously) —
  * if both need one at once a second handle is loaded and cached too.
+ * Handles are keyed on their stream count as well: the stereo chain uses a
+ * single two-stream handle, the mic chain a one-stream one.
  *
  * Handles are not destroyed when a chain deactivates — only once, at
  * process exit, by destroy_effect_cache(). The cache is bounded by the
- * number of candidates that have actually loaded; the mono mic chain needs
- * one handle and the stereo output chain two, so three in the common case.
+ * number of candidates that have actually loaded; the mono mic chain and the
+ * stereo output chain need one handle each, so two in the common case.
  */
 #define MAX_CACHED_EFFECTS 6
 
@@ -181,6 +191,7 @@ typedef struct {
     char         path[4096];
     int          use_dereverb;
     int          effect_version;
+    int          streams;
     NvAFX_Handle handle;
     int          in_use;
 } CachedEffect;
@@ -190,6 +201,7 @@ static int          g_effect_cache_count;
 
 static void destroy_effect_cache(void);
 static void ensure_exit_handler(void);
+static void cleanup(LADSPA_Handle handle);
 
 /* ── Model path discovery ─────────────────────────────────────────────
  * Priority:
@@ -246,17 +258,6 @@ static int find_effect_model(char *buf, size_t n, const char *sdk,
     return found;
 }
 
-/* GPU SM version for a model file: NVAFX_SM wins (broadcast-ctl writes it
- * from nvidia-smi), otherwise derive it from the .../sm_<N>/ path the model
- * was found in. Returns 0 when neither is available. */
-static int model_sm_version(const char *model_path) {
-    const char *env = getenv("NVAFX_SM");
-    if (env && *env) return atoi(env);
-    const char *p = strstr(model_path, "/sm_");
-    if (!p) return 0;
-    return atoi(p + 4);
-}
-
 /* Builds an ordered, most-preferred-first list of (model, effect)
  * candidates for activate() to try loading in turn:
  *   1. NVAFX_MODEL_PATH env var, if set — a single explicit candidate,
@@ -264,8 +265,7 @@ static int model_sm_version(const char *model_path) {
  *   2. dereverb_denoiser (noise + room echo removal — closer to what
  *      NVIDIA Broadcast applies by default on Windows), if that feature
  *      was linked in at build time, its model is present, and NVAFX_EFFECT
- *      hasn't forced plain denoiser. Skipped on SM 120 (Blackwell), where
- *      the SDK reports EFFECT_NOT_AVAILABLE — unless explicitly forced.
+ *      hasn't forced plain denoiser.
  *   3. Plain denoiser, "v2" model — a newer retrain with noticeably better
  *      suppression of sharp transients (keyboard/mouse clicks) than v1.
  *   4. Plain denoiser, original "v1" model.
@@ -290,32 +290,14 @@ static int build_candidates(ModelCandidate *out, int max_out) {
 
 #ifdef NVAFX_HAS_DEREVERB_DENOISER
     const char *effect_env = getenv("NVAFX_EFFECT");
-    int force_dereverb = effect_env && strcmp(effect_env, "dereverb_denoiser") == 0;
-    int want_dereverb = force_dereverb ||
-                        !(effect_env && strcmp(effect_env, "denoiser") == 0);
+    int want_dereverb = !(effect_env && strcmp(effect_env, "denoiser") == 0);
     if (want_dereverb && count < max_out) {
         static const char *f[] = { "dereverb_denoiser_48k.trtpkg" };
         if (find_effect_model(out[count].path, sizeof(out[count].path), sdk,
                                "dereverb_denoiser", f, 1)) {
-            int sm = model_sm_version(out[count].path);
-            if (!force_dereverb && sm == 120) {
-                /* Blackwell reports NvAFX_CreateEffect status 6
-                 * (EFFECT_NOT_AVAILABLE) for dereverb_denoiser. Skip the
-                 * doomed attempt rather than paying for it on every
-                 * activation; other GPUs still try it, and
-                 * NVAFX_EFFECT=dereverb_denoiser forces it here too. */
-                static int logged;
-                if (!logged) {
-                    logged = 1;
-                    fprintf(stderr, "broadcast-maxine: skipping dereverb_denoiser "
-                                    "on sm_%d (known NvAFX status 6); set "
-                                    "NVAFX_EFFECT=dereverb_denoiser to force\n", sm);
-                }
-            } else {
-                out[count].use_dereverb = 1;
-                out[count].effect_version = 0;
-                count++;
-            }
+            out[count].use_dereverb = 1;
+            out[count].effect_version = 0;
+            count++;
         }
     }
 #endif
@@ -358,7 +340,8 @@ static void ring_read(float *ring, int rpos, float *dst, int n) {
 }
 
 /* ── Helpers ──────────────────────────────────────────────────────────── */
-static NvAFX_Handle create_denoiser(const char *model_path, int use_dereverb, int effect_version) {
+static NvAFX_Handle create_denoiser(const char *model_path, int use_dereverb,
+                                    int effect_version, int streams) {
     NvAFX_Handle h = NULL;
     NvAFX_Status st;
     const char *effect_selector = NVAFX_EFFECT_DENOISER;
@@ -379,7 +362,7 @@ static NvAFX_Handle create_denoiser(const char *model_path, int use_dereverb, in
 
     /* SDK v2.x requires sample rate and stream count before NvAFX_Load */
     NvAFX_SetU32(h, NVAFX_PARAM_INPUT_SAMPLE_RATE, 48000);
-    NvAFX_SetU32(h, NVAFX_PARAM_NUM_STREAMS, 1);
+    NvAFX_SetU32(h, NVAFX_PARAM_NUM_STREAMS, (unsigned)streams);
 
     /* Required for the "v2" denoiser model specifically — without this the
      * SDK validates against effect_version 1 (its default) and NvAFX_Load
@@ -416,7 +399,7 @@ static NvAFX_Handle create_denoiser(const char *model_path, int use_dereverb, in
  *
  * *from_cache is set to 1 when an already-loaded handle was reused, 0 when
  * a new one had to be loaded (or on failure). */
-static NvAFX_Handle acquire_effect(const ModelCandidate *c, int *from_cache) {
+static NvAFX_Handle acquire_effect(const ModelCandidate *c, int streams, int *from_cache) {
     *from_cache = 0;
 
     for (int i = 0; i < g_effect_cache_count; i++) {
@@ -424,13 +407,14 @@ static NvAFX_Handle acquire_effect(const ModelCandidate *c, int *from_cache) {
         if (e->in_use) continue;
         if (e->effect_version != c->effect_version ||
             e->use_dereverb != c->use_dereverb ||
+            e->streams != streams ||
             strcmp(e->path, c->path) != 0)
             continue;
 
         /* Drop the previous stream's model state so a reused handle starts
          * clean, exactly like the freshly-created one it replaces. */
-        NvAFX_Bool reset[1] = { NVAFX_TRUE };
-        NvAFX_Status st = NvAFX_Reset(e->handle, reset, 1);
+        NvAFX_Bool reset[2] = { NVAFX_TRUE, NVAFX_TRUE };
+        NvAFX_Status st = NvAFX_Reset(e->handle, reset, streams);
         if (st != NVAFX_STATUS_SUCCESS)
             fprintf(stderr, "broadcast-maxine: NvAFX_Reset on cached effect failed: %d\n", st);
 
@@ -445,13 +429,14 @@ static NvAFX_Handle acquire_effect(const ModelCandidate *c, int *from_cache) {
         return NULL;
     }
 
-    NvAFX_Handle h = create_denoiser(c->path, c->use_dereverb, c->effect_version);
+    NvAFX_Handle h = create_denoiser(c->path, c->use_dereverb, c->effect_version, streams);
     if (!h) return NULL;
 
     CachedEffect *e = &g_effect_cache[g_effect_cache_count++];
     snprintf(e->path, sizeof(e->path), "%s", c->path);
     e->use_dereverb = c->use_dereverb;
     e->effect_version = c->effect_version;
+    e->streams = streams;
     e->handle = h;
     e->in_use = 1;
 
@@ -522,15 +507,19 @@ static LADSPA_Handle instantiate(const LADSPA_Descriptor *desc,
             inst->candidates[0].use_dereverb ? "dereverb_denoiser" : "denoiser",
             inst->candidates[0].path);
 
-    inst->in_buf_l  = (float *)malloc(NUM_SAMPLES_MONO * sizeof(float));
-    inst->out_buf_l = (float *)malloc(NUM_SAMPLES_MONO * sizeof(float));
+    int channels = inst->is_stereo ? 2 : 1;
+    inst->in_buf  = (float *)calloc((size_t)channels * NUM_SAMPLES_MONO, sizeof(float));
+    inst->out_buf = (float *)calloc((size_t)channels * NUM_SAMPLES_MONO, sizeof(float));
     inst->in_ring_l  = (float *)calloc(RING_SIZE, sizeof(float));
     inst->out_ring_l = (float *)calloc(RING_SIZE, sizeof(float));
     if (inst->is_stereo) {
-        inst->in_buf_r  = (float *)malloc(NUM_SAMPLES_MONO * sizeof(float));
-        inst->out_buf_r = (float *)malloc(NUM_SAMPLES_MONO * sizeof(float));
         inst->in_ring_r  = (float *)calloc(RING_SIZE, sizeof(float));
         inst->out_ring_r = (float *)calloc(RING_SIZE, sizeof(float));
+    }
+    if (!inst->in_buf || !inst->out_buf || !inst->in_ring_l || !inst->out_ring_l ||
+        (inst->is_stereo && (!inst->in_ring_r || !inst->out_ring_r))) {
+        cleanup((LADSPA_Handle)inst);
+        return NULL;
     }
 
     return (LADSPA_Handle)inst;
@@ -555,29 +544,27 @@ static void activate(LADSPA_Handle handle) {
      * NvAFX_CreateEffect/Load will succeed for it at runtime, so this is
      * what keeps the stream processed by falling through to the next
      * (ultimately the proven-working plain denoiser) instead of the
-     * stream running unfiltered. */
+     * stream running unfiltered.
+     *
+     * Stereo asks for one two-stream handle; if no candidate loads that
+     * way it settles for a one-stream handle and copies the denoised L to
+     * R, rather than passing both channels through unfiltered. */
     int from_cache = 0;
     inst->active_candidate = -1;
-    for (int i = 0; i < inst->n_candidates; i++) {
-        ModelCandidate *c = &inst->candidates[i];
-        inst->effect = acquire_effect(c, &from_cache);
-        if (inst->effect) {
-            inst->active_candidate = i;
-            break;
-        }
-        fprintf(stderr, "broadcast-maxine: candidate %d/%d (%s) failed, trying next...\n",
-                i + 1, inst->n_candidates,
-                c->use_dereverb ? "dereverb_denoiser" : "denoiser");
-    }
-
-    if (inst->active_candidate >= 0 && inst->is_stereo) {
-        ModelCandidate *c = &inst->candidates[inst->active_candidate];
-        int cached_r = 0;
-        inst->effect_r = acquire_effect(c, &cached_r);
-        if (!inst->effect_r) {
-            fprintf(stderr, "broadcast-maxine: stereo R channel load failed, "
-                            "falling back to mono-duplicated output\n");
-            /* Fall back gracefully — run() will duplicate L→R */
+    for (int streams = inst->is_stereo ? 2 : 1; streams >= 1 && !inst->effect; streams--) {
+        for (int i = 0; i < inst->n_candidates; i++) {
+            ModelCandidate *c = &inst->candidates[i];
+            inst->effect = acquire_effect(c, streams, &from_cache);
+            if (inst->effect) {
+                inst->active_candidate = i;
+                inst->streams = streams;
+                break;
+            }
+            fprintf(stderr, "broadcast-maxine: candidate %d/%d (%s, %d stream%s) failed, "
+                            "trying next...\n",
+                    i + 1, inst->n_candidates,
+                    c->use_dereverb ? "dereverb_denoiser" : "denoiser",
+                    streams, streams == 1 ? "" : "s");
         }
     }
     pthread_mutex_unlock(&g_trt_load_mutex);
@@ -587,9 +574,10 @@ static void activate(LADSPA_Handle handle) {
                         "running in passthrough mode\n", inst->n_candidates);
     } else {
         ModelCandidate *c = &inst->candidates[inst->active_candidate];
-        fprintf(stderr, "broadcast-maxine: effect ready (%s%s, %s): %s\n",
+        fprintf(stderr, "broadcast-maxine: effect ready (%s, %s%s, %s): %s\n",
                 c->use_dereverb ? "dereverb_denoiser" : "denoiser",
-                inst->is_stereo ? ", stereo" : ", mono",
+                inst->is_stereo ? "stereo" : "mono",
+                inst->is_stereo && inst->streams == 1 ? " via L→R copy" : "",
                 from_cache ? "cached" : "loaded", c->path);
     }
 }
@@ -609,8 +597,9 @@ static void run(LADSPA_Handle handle, unsigned long sample_count) {
     MaxineInstance *inst = (MaxineInstance *)handle;
     if (!inst->port_in_l || !inst->port_out_l) return;
 
-    /* Passthrough when denoiser failed to load */
-    if (!inst->effect) {
+    /* Passthrough when the denoiser failed to load, or for a quantum too
+     * big for the rings (see RING_SIZE). */
+    if (!inst->effect || sample_count > RING_SIZE - NUM_SAMPLES_MONO) {
         memcpy(inst->port_out_l, inst->port_in_l, sample_count * sizeof(float));
         if (inst->is_stereo && inst->port_in_r && inst->port_out_r)
             memcpy(inst->port_out_r, inst->port_in_r, sample_count * sizeof(float));
@@ -634,34 +623,36 @@ static void run(LADSPA_Handle handle, unsigned long sample_count) {
     /* ── Step 2: process all complete 480-sample frames ─────────────────
      * L and R are read at the SAME rpos; counters advance once per frame. */
     while (inst->in_avail >= NUM_SAMPLES_MONO) {
-        ring_read(inst->in_ring_l, inst->in_rpos, inst->in_buf_l, NUM_SAMPLES_MONO);
+        ring_read(inst->in_ring_l, inst->in_rpos, inst->in_buf, NUM_SAMPLES_MONO);
         if (inst->is_stereo && inst->in_ring_r)
-            ring_read(inst->in_ring_r, inst->in_rpos, inst->in_buf_r, NUM_SAMPLES_MONO);
+            ring_read(inst->in_ring_r, inst->in_rpos, inst->in_buf + NUM_SAMPLES_MONO,
+                      NUM_SAMPLES_MONO);
         inst->in_rpos  = (inst->in_rpos + NUM_SAMPLES_MONO) % RING_SIZE;
         inst->in_avail -= NUM_SAMPLES_MONO;
 
-        /* Process L channel */
-        float *in_l[1]  = { inst->in_buf_l };
-        float *out_l[1] = { inst->out_buf_l };
-        NvAFX_Run(inst->effect, (const float **)in_l, out_l, NUM_SAMPLES_MONO, 1);
-        for (int i = 0; i < NUM_SAMPLES_MONO; i++)
-            inst->out_buf_l[i] = intensity * inst->out_buf_l[i]
-                                + (1.0f - intensity) * inst->in_buf_l[i];
+        /* L is stream 0 and R stream 1 of one packed buffer; a mono
+         * handle (streams == 1) only processes L. */
+        int run_r = inst->is_stereo && inst->streams == 2;
+        const float *in[1] = { inst->in_buf };
+        float *out[1] = { inst->out_buf };
+        if (NvAFX_Run(inst->effect, in, out, NUM_SAMPLES_MONO, 1) != NVAFX_STATUS_SUCCESS)
+            /* Don't emit whatever was left in out_buf: pass this frame dry. */
+            memcpy(inst->out_buf, inst->in_buf,
+                   (size_t)(run_r ? 2 : 1) * NUM_SAMPLES_MONO * sizeof(float));
 
-        /* Process R channel (or duplicate L) */
-        float *ready_r = inst->out_buf_l; /* default: duplicate denoised L */
-        if (inst->is_stereo && inst->effect_r && inst->in_buf_r) {
-            float *in_r[1]  = { inst->in_buf_r };
-            float *out_r[1] = { inst->out_buf_r };
-            NvAFX_Run(inst->effect_r, (const float **)in_r, out_r, NUM_SAMPLES_MONO, 1);
+        float *out_l = inst->out_buf;
+        float *out_r = inst->out_buf + NUM_SAMPLES_MONO;
+        for (int i = 0; i < NUM_SAMPLES_MONO; i++)
+            out_l[i] = intensity * out_l[i] + (1.0f - intensity) * inst->in_buf[i];
+        if (run_r) {
             for (int i = 0; i < NUM_SAMPLES_MONO; i++)
-                inst->out_buf_r[i] = intensity * inst->out_buf_r[i]
-                                    + (1.0f - intensity) * inst->in_buf_r[i];
-            ready_r = inst->out_buf_r;
+                out_r[i] = intensity * out_r[i]
+                         + (1.0f - intensity) * inst->in_buf[NUM_SAMPLES_MONO + i];
         }
+        float *ready_r = run_r ? out_r : out_l; /* else duplicate denoised L */
 
         /* Write processed frames to output rings at the SAME wpos */
-        ring_write(inst->out_ring_l, inst->out_wpos, inst->out_buf_l, NUM_SAMPLES_MONO);
+        ring_write(inst->out_ring_l, inst->out_wpos, out_l, NUM_SAMPLES_MONO);
         if (inst->is_stereo && inst->out_ring_r)
             ring_write(inst->out_ring_r, inst->out_wpos, ready_r, NUM_SAMPLES_MONO);
         inst->out_wpos  = (inst->out_wpos + NUM_SAMPLES_MONO) % RING_SIZE;
@@ -691,14 +682,10 @@ static void cleanup(LADSPA_Handle handle) {
     MaxineInstance *inst = (MaxineInstance *)handle;
     if (!inst) return;
     pthread_mutex_lock(&g_trt_load_mutex);
-    if (inst->effect_r && inst->effect_r != inst->effect)
-        release_effect(inst->effect_r);
     release_effect(inst->effect);
     pthread_mutex_unlock(&g_trt_load_mutex);
-    free(inst->in_buf_l);
-    free(inst->out_buf_l);
-    free(inst->in_buf_r);
-    free(inst->out_buf_r);
+    free(inst->in_buf);
+    free(inst->out_buf);
     free(inst->in_ring_l);
     free(inst->in_ring_r);
     free(inst->out_ring_l);

@@ -6,6 +6,39 @@ use std::path::PathBuf;
 
 const STATE_DIR: &str = ".local/state/broadcast";
 const STATE_FILE: &str = "config.json";
+const LOCK_FILE: &str = "lock";
+
+/// Exclusive advisory lock (flock) that serialises broadcast's
+/// read-modify-write of the state file and the PipeWire changes that go with
+/// it, across processes: the CLI, the GUI, the Omarchy panel and bar widget
+/// can all toggle at once, and two interleaved toggles each restart PipeWire
+/// and save whichever state they loaded last. Released on drop.
+#[derive(Debug)]
+pub struct StateLock {
+    _file: fs::File,
+}
+
+impl StateLock {
+    /// Block until the lock is held.
+    pub fn acquire() -> Result<Self> {
+        let home = std::env::var("HOME").unwrap_or_else(|_| "/tmp".into());
+        Self::acquire_at(&PathBuf::from(home).join(STATE_DIR).join(LOCK_FILE))
+    }
+
+    pub fn acquire_at(path: &std::path::Path) -> Result<Self> {
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).context("Failed to create state directory")?;
+        }
+        let file = fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(path)
+            .with_context(|| format!("Failed to open lock file {}", path.display()))?;
+        file.lock().context("Failed to lock broadcast state")?;
+        Ok(Self { _file: file })
+    }
+}
 
 fn default_maxine_intensity() -> f32 {
     1.0
@@ -191,7 +224,18 @@ impl BroadcastState {
             fs::create_dir_all(parent).context("Failed to create state directory")?;
         }
         let data = serde_json::to_string_pretty(self)?;
-        fs::write(path, data).context("Failed to write state file")?;
+        // Write a sibling temp file and rename it over the real one, so a
+        // crash or a concurrent reader never sees a half-written file (which
+        // would fail to parse and break every command until fixed by hand).
+        let mut tmp_name = path.file_name().unwrap_or_default().to_os_string();
+        tmp_name.push(format!(".tmp.{}", std::process::id()));
+        let tmp = path.with_file_name(tmp_name);
+        fs::write(&tmp, data).context("Failed to write state file")?;
+        fs::rename(&tmp, path)
+            .inspect_err(|_| {
+                let _ = fs::remove_file(&tmp);
+            })
+            .context("Failed to replace state file")?;
         Ok(())
     }
 
@@ -634,5 +678,43 @@ mod tests {
         let json = r#"{"active":true,"default_route":"direct"}"#;
         let s: BroadcastState = serde_json::from_str(json).unwrap();
         assert_eq!(s.maxine_intensity, 1.0);
+    }
+
+    // ── save atomicity ─────────────────────────────────────────────────
+
+    #[test]
+    fn test_save_replaces_file_and_leaves_no_temp_behind() {
+        let dir = std::env::temp_dir().join(format!("broadcast_atomic_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let path = dir.join("config.json");
+
+        let mut s = BroadcastState::default();
+        s.save_to(&path).unwrap();
+        s.active = false;
+        s.save_to(&path).unwrap();
+
+        assert!(!BroadcastState::load_from(&path).unwrap().active);
+        let entries: Vec<_> = fs::read_dir(&dir).unwrap().flatten().collect();
+        assert_eq!(entries.len(), 1, "temp file left behind: {entries:?}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    // ── StateLock ──────────────────────────────────────────────────────
+
+    #[test]
+    fn test_state_lock_is_exclusive_until_dropped() {
+        let dir = std::env::temp_dir().join(format!("broadcast_lock_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let path = dir.join("lock");
+
+        let held = StateLock::acquire_at(&path).unwrap();
+        // flock is per open file description, so a second open in this
+        // same process contends exactly like another process would.
+        let other = fs::OpenOptions::new().write(true).open(&path).unwrap();
+        assert!(other.try_lock().is_err(), "lock should be held");
+
+        drop(held);
+        assert!(other.try_lock().is_ok(), "lock should be released on drop");
+        let _ = fs::remove_dir_all(&dir);
     }
 }

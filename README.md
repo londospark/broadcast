@@ -26,7 +26,7 @@ The [Omarchy plugin](#omarchy-plugin)'s panel — backend selector, GPU intensit
 
 - **PipeWire** (with `pactl` / PulseAudio compatibility)
 - **DeepFilterNet LADSPA plugin** — provides the AI noise suppression
-  - Arch/CachyOS: `paru -S libdeep_filter_ladspa-git`
+  - Arch/CachyOS: `sudo pacman -S deepfilternet-ladspa` (official `extra` repo)
 - **NVIDIA Maxine** (optional, GPU-accelerated alternative to DeepFilterNet, RTX
   20-series or newer) — every release bundles the runtime for you, no NGC
   account needed: `bash scripts/install-maxine-runtime.sh`. See
@@ -91,7 +91,7 @@ cp target/release/broadcast-ctl target/release/broadcast-gui ~/.local/bin/
 
 ```sh
 # Arch/CachyOS
-paru -S libdeep_filter_ladspa-git ladspa
+sudo pacman -S deepfilternet-ladspa ladspa
 ```
 
 ### 2. Install PipeWire filter chain configs

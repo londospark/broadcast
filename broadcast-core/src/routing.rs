@@ -84,10 +84,16 @@ pub fn route_app(
     // replaced on disk by an upgrade. Without this, `route "brave (deleted)"
     // direct` matched nothing while still persisting the normalised key,
     // so the toggle appeared to do nothing.
+    //
+    // Match whole names only. A substring match let a short argument catch
+    // unrelated apps ("code" matched "vscode", "a" matched everything).
     let app_lower = normalize_binary(app_name);
+    if app_lower.is_empty() {
+        anyhow::bail!("No app name given");
+    }
     for input in &inputs {
-        let matches = normalize_binary(&input.app_binary).contains(&app_lower)
-            || input.client_name.to_lowercase().contains(&app_lower);
+        let matches = normalize_binary(&input.app_binary) == app_lower
+            || input.client_name.trim().to_lowercase() == app_lower;
         if matches {
             backend.move_sink_input(input.id, target)?;
             routed += 1;
@@ -194,7 +200,13 @@ pub fn bypass_all(backend: &dyn PipeWireBackend, state: &BroadcastState) -> Resu
 /// List currently running audio apps with their current routing.
 pub fn list_apps(backend: &dyn PipeWireBackend, state: &BroadcastState) -> Result<Vec<AppInfo>> {
     let inputs = backend.list_sink_inputs()?;
-    let broadcast_idx = backend.get_sink_index(&state.nodes.output_sink)?;
+    // pactl only lists a filter sink once it has carried some audio, so an
+    // index lookup can miss it; fall back to its object.serial, which is
+    // the index pipewire-pulse gives it.
+    let broadcast_idx = match backend.get_sink_index(&state.nodes.output_sink)? {
+        Some(idx) => Some(idx),
+        None => pipewire::find_node_serial_in(&backend.pw_dump()?, &state.nodes.output_sink),
+    };
 
     let mut apps = Vec::new();
     for input in &inputs {
@@ -489,6 +501,61 @@ mod tests {
             *backend.moved_inputs.borrow(),
             vec![(100, FILTER.to_string())]
         );
+    }
+
+    #[test]
+    fn test_route_app_does_not_match_substrings() {
+        let inputs = vec![
+            make_input(100, 5, "vscode", "Visual Studio Code", "Playback"),
+            make_input(101, 5, "code", "Code", "Playback"),
+        ];
+        let backend = backend_with_sinks(inputs);
+        let state = default_state();
+
+        let routed = route_app(&backend, &state, "code", AppRoute::Filtered).unwrap();
+        assert_eq!(routed, 1);
+        assert_eq!(
+            *backend.moved_inputs.borrow(),
+            vec![(101, FILTER.to_string())]
+        );
+    }
+
+    #[test]
+    fn test_route_app_matches_client_name_case_insensitively() {
+        let inputs = vec![make_input(100, 5, "", "Spotify", "Music")];
+        let backend = backend_with_sinks(inputs);
+        let state = default_state();
+
+        let routed = route_app(&backend, &state, "spotify", AppRoute::Filtered).unwrap();
+        assert_eq!(routed, 1);
+    }
+
+    #[test]
+    fn test_list_apps_falls_back_to_serial_when_pactl_misses_filter_sink() {
+        let inputs = vec![make_input(100, 77, "brave", "Brave", "Playback")];
+        let backend = MockBackend::new();
+        *backend.sink_inputs.borrow_mut() = inputs;
+        // pactl doesn't list the filter sink yet...
+        *backend.pw_dump_result.borrow_mut() = vec![json!({
+            "id": 60,
+            "type": "PipeWire:Interface:Node",
+            "info": { "props": { "node.name": FILTER, "object.serial": 77 } }
+        })];
+        let state = default_state();
+
+        let apps = list_apps(&backend, &state).unwrap();
+        // ...but its serial still identifies the stream as filtered.
+        assert_eq!(apps[0].route, AppRoute::Filtered);
+    }
+
+    #[test]
+    fn test_route_app_rejects_empty_name() {
+        // An empty name would otherwise match every stream that has no
+        // binary (or no client name) at all.
+        let inputs = vec![make_input(100, 5, "", "", "Playback")];
+        let backend = backend_with_sinks(inputs);
+        assert!(route_app(&backend, &default_state(), " ", AppRoute::Filtered).is_err());
+        assert!(backend.moved_inputs.borrow().is_empty());
     }
 
     #[test]

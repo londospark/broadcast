@@ -6,8 +6,8 @@ use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
 use broadcast_core::backend::{PipeWireBackend, RealBackend};
-use broadcast_core::state::{AppRoute, Backend, BroadcastState};
-use broadcast_core::{filter, is_maxine_available, routing, AudioDevice, FilterHealth};
+use broadcast_core::state::{AppRoute, Backend, BroadcastState, StateLock};
+use broadcast_core::{control, filter, is_maxine_available, routing, AudioDevice, FilterHealth};
 
 use crate::app_row::AppRow;
 
@@ -23,6 +23,9 @@ mod imp {
         pub toast_overlay: RefCell<Option<adw::ToastOverlay>>,
         pub health_status_label: RefCell<Option<gtk::Label>>,
         pub health_row: RefCell<Option<adw::ActionRow>>,
+        /// Set while the master switch is being put back programmatically,
+        /// so its handler doesn't treat that as a user toggle.
+        pub syncing_switch: Cell<bool>,
     }
 
     #[glib::object_subclass]
@@ -402,112 +405,115 @@ impl BroadcastWindow {
         *imp.health_status_label.borrow_mut() = Some(health_status_label.clone());
         *imp.health_row.borrow_mut() = Some(health_row.clone());
 
-        // Connect master switch
+        // Connect master switch. Turning Maxine on or off restarts PipeWire
+        // (seconds), so the work runs on a worker thread and the switch is
+        // insensitive until it finishes.
         let win = self.clone();
-        master_switch.connect_state_set(move |_switch, active| {
-            let backend = RealBackend;
-            let mut state = win.imp().state.borrow_mut();
-            state.active = active;
-            if let Err(e) = filter::set_filter_active(&backend, &state, active) {
-                drop(state);
-                win.show_toast(&format!("Filter error: {e}"));
+        master_switch.connect_state_set(move |switch, active| {
+            if win.imp().syncing_switch.get() {
                 return glib::Propagation::Proceed;
             }
-            if active {
-                if let Err(e) = routing::apply_routes(&backend, &state) {
-                    win.show_toast(&format!("Routing error: {e}"));
-                }
-                // Set default source to the clean filtered mic
-                let source = state.filtered_source_name();
-                if let Err(e) = backend.set_default_source(source) {
-                    win.show_toast(&format!("Could not set default source: {e}"));
-                }
-            } else if let Err(e) = routing::bypass_all(&backend, &state) {
-                win.show_toast(&format!("Bypass error: {e}"));
-            }
-            if let Err(e) = state.save() {
-                win.show_toast(&format!("Save error: {e}"));
-            }
-
-            mic_status.set_text(if active { "Active" } else { "Bypassed" });
-            output_status.set_text(if active { "Filtered" } else { "Bypassed" });
-            for label in [&mic_status, &output_status] {
-                if active {
-                    label.remove_css_class("dim-label");
-                    label.add_css_class("success");
-                } else {
-                    label.remove_css_class("success");
-                    label.add_css_class("dim-label");
-                }
-            }
-            if let Some(row) = &master_row_opt {
-                row.set_subtitle(if active { "Active" } else { "Off" });
-            }
-
+            switch.set_sensitive(false);
+            let mic_status = mic_status.clone();
+            let output_status = output_status.clone();
+            let master_row_opt = master_row_opt.clone();
+            let switch = switch.clone();
+            win.run_locked(
+                move |state| control::set_active(&RealBackend, state, active),
+                move |win, result| {
+                    switch.set_sensitive(true);
+                    let warnings = match result {
+                        Ok(w) => w,
+                        Err(e) => {
+                            win.show_toast(&format!("Filter error: {e}"));
+                            // Put the switch back without re-running this handler.
+                            win.imp().syncing_switch.set(true);
+                            switch.set_active(!active);
+                            win.imp().syncing_switch.set(false);
+                            return;
+                        }
+                    };
+                    for w in warnings {
+                        win.show_toast(&w);
+                    }
+                    mic_status.set_text(if active { "Active" } else { "Bypassed" });
+                    output_status.set_text(if active { "Filtered" } else { "Bypassed" });
+                    for label in [&mic_status, &output_status] {
+                        if active {
+                            label.remove_css_class("dim-label");
+                            label.add_css_class("success");
+                        } else {
+                            label.remove_css_class("success");
+                            label.add_css_class("dim-label");
+                        }
+                    }
+                    if let Some(row) = &master_row_opt {
+                        row.set_subtitle(if active { "Active" } else { "Off" });
+                    }
+                    win.refresh_health();
+                },
+            );
             glib::Propagation::Proceed
         });
 
         // Connect default route switch
         let win = self.clone();
         default_switch.connect_state_set(move |_switch, active| {
-            let mut state = win.imp().state.borrow_mut();
-            state.default_route = if active {
+            let route = if active {
                 AppRoute::Filtered
             } else {
                 AppRoute::Direct
             };
             default_label.set_text(if active { "Filtered" } else { "Direct" });
-            let _ = state.save();
+            win.run_locked(
+                move |state| {
+                    state.default_route = route;
+                    Ok(())
+                },
+                |win, result| win.toast_if_err(result, "Save error"),
+            );
             glib::Propagation::Proceed
         });
 
         // Connect output device combo
         let win = self.clone();
         output_combo.connect_selected_notify(move |combo| {
-            let idx = combo.selected();
-            let mut state = win.imp().state.borrow_mut();
-            if idx == 0 {
-                state.set_preferred_output_sink(None);
-            } else {
-                let dev_idx = (idx - 1) as usize;
-                if dev_idx < output_devices.len() {
-                    state.set_preferred_output_sink(Some(output_devices[dev_idx].name.clone()));
-                }
-            }
-            if let Err(e) = state.save() {
-                drop(state);
-                win.show_toast(&format!("Save error: {e}"));
-                return;
-            }
-            if state.active {
-                let backend = RealBackend;
-                if let Err(e) = routing::apply_routes(&backend, &state) {
-                    drop(state);
-                    win.show_toast(&format!("Routing error: {e}"));
-                }
-            }
+            let idx = combo.selected() as usize;
+            let sink = idx
+                .checked_sub(1)
+                .and_then(|i| output_devices.get(i))
+                .map(|d| d.name.clone());
+            win.run_locked(
+                move |state| {
+                    state.set_preferred_output_sink(sink);
+                    if state.active {
+                        routing::apply_routes(&RealBackend, state)?;
+                    }
+                    Ok(())
+                },
+                |win, result| win.toast_if_err(result, "Routing error"),
+            );
         });
 
         // Connect input device combo
         let win = self.clone();
         input_combo.connect_selected_notify(move |combo| {
-            let idx = combo.selected();
-            let mut state = win.imp().state.borrow_mut();
-            if idx == 0 {
-                state.set_preferred_input_source(None);
-            } else {
-                let dev_idx = (idx - 1) as usize;
-                if dev_idx < input_devices.len() {
-                    state.set_preferred_input_source(Some(input_devices[dev_idx].name.clone()));
-                }
-            }
-            if let Err(e) = state.save() {
-                drop(state);
-                win.show_toast(&format!("Save error: {e}"));
-            }
+            let idx = combo.selected() as usize;
+            let source = idx
+                .checked_sub(1)
+                .and_then(|i| input_devices.get(i))
+                .map(|d| d.name.clone());
+            win.run_locked(
+                move |state| {
+                    state.set_preferred_input_source(source);
+                    Ok(())
+                },
+                |win, result| win.toast_if_err(result, "Save error"),
+            );
         });
 
-        // Connect backend combo
+        // Connect backend combo. Leaving Maxine unloads it now (restarting
+        // PipeWire), so the model doesn't hold VRAM until install-config.
         let win = self.clone();
         let intensity_row_clone = intensity_row.clone();
         backend_combo.connect_selected_notify(move |combo| {
@@ -522,36 +528,50 @@ impl BroadcastWindow {
                 );
                 return;
             }
-            let mut state = win.imp().state.borrow_mut();
-            state.set_backend(new_backend);
-            if let Err(e) = state.save() {
-                drop(state);
-                win.show_toast(&format!("Save error: {e}"));
-                return;
-            }
-            drop(state);
+            combo.set_sensitive(false);
             intensity_row_clone.set_visible(new_backend == Backend::Maxine);
-            win.show_toast(&format!(
-                "Backend → {new_backend}  Run: broadcast-ctl install-config --apply"
-            ));
+            let combo = combo.clone();
+            win.run_locked(
+                move |state| control::switch_backend(&RealBackend, state, new_backend),
+                move |win, result| {
+                    combo.set_sensitive(true);
+                    match result {
+                        Ok(()) => win.show_toast(&format!(
+                            "Backend → {new_backend}  Run: broadcast-ctl install-config --apply"
+                        )),
+                        Err(e) => win.show_toast(&format!("Filter error: {e}")),
+                    }
+                    win.refresh_health();
+                },
+            );
         });
 
-        // Connect intensity slider
+        // Connect intensity slider. Applied live through the chains'
+        // Intensity control, debounced so a drag sends one update.
         let win = self.clone();
+        let pending: Rc<Cell<Option<glib::SourceId>>> = Rc::default();
         intensity_adj.connect_value_changed(move |adj| {
             let intensity = (adj.value() / 100.0) as f32;
-            let mut state = win.imp().state.borrow_mut();
-            state.maxine_intensity = intensity;
-            if let Err(e) = state.save() {
-                drop(state);
-                win.show_toast(&format!("Save error: {e}"));
-                return;
+            if let Some(id) = pending.take() {
+                id.remove();
             }
-            drop(state);
-            win.show_toast(&format!(
-                "Maxine intensity → {:.0}%  Run: broadcast-ctl install-config --apply",
-                intensity * 100.0
-            ));
+            let win = win.clone();
+            let pending_inner = pending.clone();
+            let id =
+                glib::timeout_add_local_once(std::time::Duration::from_millis(250), move || {
+                    pending_inner.set(None);
+                    win.run_locked(
+                        move |state| {
+                            state.maxine_intensity = intensity.clamp(0.0, 1.0);
+                            if state.active && state.backend == Backend::Maxine {
+                                filter::apply_maxine_intensity(&RealBackend, state)?;
+                            }
+                            Ok(())
+                        },
+                        |win, result| win.toast_if_err(result, "Intensity error"),
+                    );
+                });
+            pending.set(Some(id));
         });
 
         // Connect Fix button
@@ -627,6 +647,11 @@ impl BroadcastWindow {
             app_list.remove(&child);
         }
 
+        // Pick up changes broadcast-ctl or the Omarchy panel made since.
+        if let Ok(latest) = BroadcastState::load() {
+            *imp.state.borrow_mut() = latest;
+        }
+
         let backend = RealBackend;
         let state = imp.state.borrow();
 
@@ -648,22 +673,17 @@ impl BroadcastWindow {
             let win = self.clone();
             let binary = app.binary.clone();
             row.connect_route_changed(move |route| {
-                let backend = RealBackend;
-                let is_active = {
-                    let mut state = win.imp().state.borrow_mut();
-                    state.set_app_route(&binary, route);
-                    if let Err(e) = state.save() {
-                        win.show_toast(&format!("Save error: {e}"));
-                    }
-                    state.active
-                };
-                if is_active {
-                    let state = win.imp().state.borrow();
-                    if let Err(e) = routing::route_app(&backend, &state, &binary, route) {
-                        drop(state);
-                        win.show_toast(&format!("Route error: {e}"));
-                    }
-                }
+                let binary = binary.clone();
+                win.run_locked(
+                    move |state| {
+                        state.set_app_route(&binary, route);
+                        if state.active {
+                            routing::route_app(&RealBackend, state, &binary, route)?;
+                        }
+                        Ok(())
+                    },
+                    |win, result| win.toast_if_err(result, "Route error"),
+                );
             });
 
             app_list.append(&row.widget());
@@ -709,6 +729,44 @@ impl BroadcastWindow {
             label.remove_css_class("error");
             label.add_css_class("warning");
             row.set_subtitle(&issues_text);
+        }
+    }
+
+    /// Run `work` on a worker thread against the latest saved state, under
+    /// the cross-process state lock, then save it and hand the result to
+    /// `done` back on the main thread.
+    ///
+    /// Always loading fresh from disk (rather than mutating this window's
+    /// copy) keeps changes made meanwhile by broadcast-ctl or the Omarchy
+    /// panel; working off-thread keeps the window responsive while the lock
+    /// waits on another toggle, or while PipeWire restarts.
+    fn run_locked<T: Send + 'static>(
+        &self,
+        work: impl FnOnce(&mut BroadcastState) -> anyhow::Result<T> + Send + 'static,
+        done: impl FnOnce(&Self, anyhow::Result<T>) + 'static,
+    ) {
+        let win = self.clone();
+        glib::spawn_future_local(async move {
+            let result = gio::spawn_blocking(move || {
+                let _lock = StateLock::acquire()?;
+                let mut state = BroadcastState::load()?;
+                let out = work(&mut state)?;
+                state.save()?;
+                Ok((state, out))
+            })
+            .await
+            .unwrap_or_else(|_| Err(anyhow::anyhow!("background task panicked")));
+            let result = result.map(|(state, out)| {
+                *win.imp().state.borrow_mut() = state;
+                out
+            });
+            done(&win, result);
+        });
+    }
+
+    fn toast_if_err(&self, result: anyhow::Result<()>, what: &str) {
+        if let Err(e) = result {
+            self.show_toast(&format!("{what}: {e}"));
         }
     }
 

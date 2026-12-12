@@ -3,7 +3,7 @@ use clap::{Parser, Subcommand};
 
 use broadcast_core::backend::{PipeWireBackend, RealBackend};
 use broadcast_core::state::{Backend, NodeNames};
-use broadcast_core::{filter, routing, state::BroadcastState};
+use broadcast_core::{control, filter, routing, state::BroadcastState};
 
 #[derive(Parser)]
 #[command(
@@ -95,9 +95,27 @@ enum Commands {
     },
 }
 
+impl Commands {
+    fn mutates(&self) -> bool {
+        !matches!(
+            self,
+            Commands::Status { .. } | Commands::Apps { .. } | Commands::Devices { .. }
+        )
+    }
+}
+
 fn main() -> Result<()> {
     let cli = Cli::parse();
     let backend = RealBackend;
+
+    // Commands that change state or PipeWire hold the cross-process lock for
+    // their whole run, so a bar middle-click, the panel and the GUI can't
+    // interleave two toggles. Read-only commands don't wait on it.
+    let _lock = if cli.command.mutates() {
+        Some(broadcast_core::state::StateLock::acquire()?)
+    } else {
+        None
+    };
 
     match cli.command {
         Commands::Toggle => cmd_toggle(&backend)?,
@@ -116,54 +134,29 @@ fn main() -> Result<()> {
         Commands::FixRouting => cmd_fix_routing(&backend)?,
         Commands::InstallService => cmd_install_service()?,
         Commands::SetBackend { backend: name } => cmd_set_backend(&backend, &name)?,
-        Commands::InstallConfig { apply } => cmd_install_config(apply)?,
-        Commands::SetIntensity { percent } => cmd_set_intensity(percent)?,
+        Commands::InstallConfig { apply } => cmd_install_config(&backend, apply)?,
+        Commands::SetIntensity { percent } => cmd_set_intensity(&backend, percent)?,
     }
     Ok(())
 }
 
 fn cmd_toggle(backend: &dyn PipeWireBackend) -> Result<()> {
-    let mut state = BroadcastState::load()?;
-    if !filter::filters_loaded(backend, &state).unwrap_or(false) {
-        eprintln!("⚠  Filter chains not loaded — run 'broadcast-ctl install-config --apply' first");
-    }
-    let active = !state.active;
-    state.active = active;
-
-    filter::set_filter_active(backend, &state, active)?;
-
-    if active {
-        routing::apply_routes(backend, &state)?;
-        ensure_default_source(backend, &state);
-    } else {
-        routing::bypass_all(backend, &state)?;
-    }
-
-    state.save()?;
-
-    let icon = if active { "󰍬" } else { "󰍭" };
-    let label = if active { "ON" } else { "OFF" };
-    eprintln!("{icon} Broadcast {label}");
-    Ok(())
+    let active = !BroadcastState::load()?.active;
+    cmd_set(backend, active)
 }
 
 fn cmd_set(backend: &dyn PipeWireBackend, active: bool) -> Result<()> {
     let mut state = BroadcastState::load()?;
-    if active && !filter::filters_loaded(backend, &state).unwrap_or(false) {
-        eprintln!("⚠  Filter chains not loaded — run 'broadcast-ctl install-config --apply' first");
+    let warnings = control::set_active(backend, &mut state, active)?;
+    for w in &warnings {
+        eprintln!("⚠  {w}");
     }
-    state.active = active;
-
-    filter::set_filter_active(backend, &state, active)?;
-
     if active {
-        routing::apply_routes(backend, &state)?;
+        warn_if_filters_missing(backend, &state);
         ensure_default_source(backend, &state);
-    } else {
-        routing::bypass_all(backend, &state)?;
     }
-
     state.save()?;
+    warn_if_maxine_left_loaded(&state);
 
     let icon = if active { "󰍬" } else { "󰍭" };
     let label = if active { "ON" } else { "OFF" };
@@ -190,6 +183,7 @@ fn cmd_status(backend: &dyn PipeWireBackend, ironbar: bool, json: bool) -> Resul
             "default_route": state.default_route,
             "maxine_intensity": state.maxine_intensity,
             "maxine_available": broadcast_core::is_maxine_available(),
+            "pipewire_holds_gpu": broadcast_core::pipewire::pipewire_holds_gpu(),
             "app_routes": state.app_routes,
             "preferred_output_sink": state.preferred_output_sink,
             "preferred_input_source": state.preferred_input_source,
@@ -202,7 +196,9 @@ fn cmd_status(backend: &dyn PipeWireBackend, ironbar: bool, json: bool) -> Resul
         } else if state.active && health.filters_loaded {
             // Running but degraded (wrong default source, etc.)
             println!("󰍬 !");
-        } else if health.filters_loaded {
+        } else if health.filters_loaded || !state.active {
+            // Off. With Maxine the chains are unloaded while off, which is
+            // expected, not the "not loaded" error state.
             println!("󰍭");
         } else {
             // Filters not loaded at all
@@ -212,6 +208,8 @@ fn cmd_status(backend: &dyn PipeWireBackend, ironbar: bool, json: bool) -> Resul
         let status = if state.active { "ON" } else { "OFF" };
         let filter_status = if health.filters_loaded {
             "loaded"
+        } else if !state.active && state.backend == Backend::Maxine {
+            "unloaded (off — VRAM freed)"
         } else {
             "not loaded"
         };
@@ -228,6 +226,14 @@ fn cmd_status(backend: &dyn PipeWireBackend, ironbar: bool, json: bool) -> Resul
                 "no".to_string()
             }
         );
+        match broadcast_core::pipewire::pipewire_gpu_memory_mib() {
+            Some(0) => println!("PipeWire VRAM: none"),
+            Some(mib) => println!("PipeWire VRAM: {mib} MiB"),
+            None if broadcast_core::pipewire::pipewire_holds_gpu() => {
+                println!("PipeWire VRAM: in use (amount unknown)")
+            }
+            None => {}
+        }
         println!("Default route: {}", state.default_route);
         println!(
             "Output device: {}",
@@ -468,6 +474,29 @@ fn cmd_set_device(
 
 // ── Helpers ────────────────────────────────────────────────────────────────
 
+/// Checked after `set_filter_active`, not before: with Maxine the chains are
+/// unloaded while off and only come back once turning on has moved them in.
+fn warn_if_filters_missing(backend: &dyn PipeWireBackend, state: &BroadcastState) {
+    if !filter::filters_loaded(backend, state).unwrap_or(false) {
+        eprintln!("⚠  Filter chains not loaded — run 'broadcast-ctl install-config --apply' first");
+    }
+}
+
+/// When Maxine shouldn't be loaded, say so if PipeWire still holds GPU
+/// memory anyway — e.g. a 50-maxine-*.conf under a name or directory
+/// broadcast doesn't manage, which no restart of ours can unload.
+fn warn_if_maxine_left_loaded(state: &BroadcastState) {
+    if state.active && state.backend == Backend::Maxine {
+        return;
+    }
+    if broadcast_core::pipewire::pipewire_holds_gpu() {
+        eprintln!(
+            "⚠  PipeWire still holds GPU memory after unloading Maxine — \
+             check ~/.config/pipewire for other configs that load libmaxine_ladspa"
+        );
+    }
+}
+
 /// Set the default PulseAudio/PipeWire source to the clean mic node.
 /// Derives the playback node name from the capture node name (strips "capture." prefix).
 fn ensure_default_source(backend: &dyn PipeWireBackend, state: &BroadcastState) {
@@ -577,6 +606,32 @@ fn cmd_fix_routing(backend: &dyn PipeWireBackend) -> Result<()> {
     Ok(())
 }
 
+/// The systemd user unit `install-service` writes.
+///
+/// No `ExecStop=... off`: a user service is stopped at every logout and
+/// shutdown, and `off` persists `active = false`, so the next login's
+/// `apply` would find broadcast switched off for good.
+fn service_unit(binary: &str) -> String {
+    format!(
+        r#"[Unit]
+Description=Broadcast Noise Suppression Router
+Documentation=https://github.com/londospark/broadcast
+After=pipewire.service wireplumber.service
+Wants=pipewire.service wireplumber.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+# Wait for WirePlumber to finish setting up audio devices
+ExecStartPre=/bin/sleep 3
+ExecStart={binary} apply
+
+[Install]
+WantedBy=default.target
+"#
+    )
+}
+
 /// Generate and enable a systemd user service for broadcast.
 fn cmd_install_service() -> Result<()> {
     let home = std::env::var("HOME").unwrap_or_else(|_| "/tmp".into());
@@ -588,26 +643,7 @@ fn cmd_install_service() -> Result<()> {
         .and_then(|p| p.to_str().map(str::to_string))
         .unwrap_or_else(|| format!("{home}/.local/bin/broadcast-ctl"));
 
-    let service = format!(
-        r#"[Unit]
-Description=Broadcast Noise Suppression Router
-Documentation=https://github.com/yourusername/broadcast
-After=pipewire.service wireplumber.service
-Wants=pipewire.service wireplumber.service
-
-[Service]
-Type=oneshot
-RemainAfterExit=yes
-# Wait for WirePlumber to finish setting up audio devices
-ExecStartPre=/bin/sleep 3
-ExecStart={binary} apply
-ExecStop={binary} off
-
-[Install]
-WantedBy=default.target
-"#,
-        binary = binary
-    );
+    let service = service_unit(&binary);
 
     let service_path = service_dir.join("broadcast.service");
     std::fs::write(&service_path, &service)?;
@@ -627,28 +663,28 @@ WantedBy=default.target
     Ok(())
 }
 
-/// Switch the noise suppression backend and regenerate PipeWire configs.
+/// Switch the noise suppression backend. Leaving Maxine unloads it right
+/// away; the new backend's configs still come from install-config.
 fn cmd_set_backend(backend: &dyn PipeWireBackend, name: &str) -> Result<()> {
     let new_backend: Backend = name.parse()?;
     let mut state = BroadcastState::load()?;
-    state.set_backend(new_backend);
+    if let Err(e) = control::switch_backend(backend, &mut state, new_backend) {
+        eprintln!("⚠  Could not switch the filter chains over: {e}");
+    }
     state.save()?;
     write_wireplumber_default_source(state.filtered_source_name())?;
     eprintln!("Backend set to: {new_backend}");
     eprintln!(
         "Run 'broadcast-ctl install-config --apply' to reload PipeWire with the new backend."
     );
-    if state.active {
-        let _ = filter::set_filter_active(backend, &state, true);
-    }
+    warn_if_maxine_left_loaded(&state);
     Ok(())
 }
 
-/// Set the Maxine denoising intensity and, if the Maxine backend is active
-/// and its config is already installed, rewrite the filter chain config with
-/// the new value in place (a PipeWire restart is still needed to apply it,
-/// same as any other `install-config` change).
-fn cmd_set_intensity(percent: f32) -> Result<()> {
+/// Set the Maxine denoising intensity. The running chains pick it up
+/// immediately via their Intensity control; the configs are rewritten too
+/// so it survives a PipeWire restart.
+fn cmd_set_intensity(backend: &dyn PipeWireBackend, percent: f32) -> Result<()> {
     let mut state = BroadcastState::load()?;
     state.maxine_intensity = (percent / 100.0).clamp(0.0, 1.0);
     state.save()?;
@@ -658,13 +694,13 @@ fn cmd_set_intensity(percent: f32) -> Result<()> {
     );
 
     if state.backend == Backend::Maxine {
-        let home = std::env::var("HOME").unwrap_or_else(|_| "/tmp".into());
-        let conf_dir = std::path::PathBuf::from(&home).join(".config/pipewire/pipewire.conf.d");
-        if conf_dir.exists() {
-            write_maxine_configs(&conf_dir, state.maxine_intensity)?;
-            eprintln!(
-                "Config rewritten. Run 'broadcast-ctl install-config --apply' to reload PipeWire."
-            );
+        write_maxine_configs(state.maxine_intensity, state.active)?;
+        if state.active {
+            match filter::apply_maxine_intensity(backend, &state) {
+                Ok(0) => eprintln!("Maxine chains not running — applies when they load."),
+                Ok(_) => eprintln!("Applied live."),
+                Err(e) => eprintln!("⚠  Could not apply live ({e}); applies on next restart."),
+            }
         }
     }
     Ok(())
@@ -672,15 +708,15 @@ fn cmd_set_intensity(percent: f32) -> Result<()> {
 
 /// Write PipeWire filter chain config files for the active backend.
 /// With --apply also restarts pipewire to reload the filter chain.
-fn cmd_install_config(apply: bool) -> Result<()> {
-    let state = BroadcastState::load()?;
+fn cmd_install_config(backend: &dyn PipeWireBackend, apply: bool) -> Result<()> {
+    let mut state = BroadcastState::load()?;
     let home = std::env::var("HOME").unwrap_or_else(|_| "/tmp".into());
     let conf_dir = std::path::PathBuf::from(&home).join(".config/pipewire/pipewire.conf.d");
     std::fs::create_dir_all(&conf_dir)?;
 
     match state.backend {
         Backend::DeepFilter => write_deepfilter_configs(&conf_dir)?,
-        Backend::Maxine => write_maxine_configs(&conf_dir, state.maxine_intensity)?,
+        Backend::Maxine => write_maxine_configs(state.maxine_intensity, state.active)?,
     }
 
     write_wireplumber_default_source(state.filtered_source_name())?;
@@ -689,25 +725,20 @@ fn cmd_install_config(apply: bool) -> Result<()> {
 
     if apply {
         eprintln!("Restarting PipeWire...");
-        let _ = std::process::Command::new("systemctl")
-            .args(["--user", "daemon-reload"])
-            .status();
-        let status = std::process::Command::new("systemctl")
-            .args([
-                "--user",
-                "restart",
-                "pipewire.service",
-                "pipewire-pulse.service",
-                "wireplumber.service",
-            ])
-            .status()?;
-        if status.success() {
-            println!("✓ PipeWire restarted");
-            // Give it a moment to load
-            std::thread::sleep(std::time::Duration::from_secs(2));
-            println!("  Filters should now be available. Run: broadcast-ctl status");
-        } else {
-            eprintln!("⚠  PipeWire restart failed — try: systemctl --user restart pipewire");
+        broadcast_core::pipewire::restart_pipewire();
+        broadcast_core::pipewire::wait_for_hardware_sink();
+        println!("✓ PipeWire restarted");
+        // A restart drops every stream back onto the default sink and
+        // renumbers the nodes, so put broadcast back the way it was: routes,
+        // the clean mic as default, and the filter's on/off control. This is
+        // also what makes a backend switch from the Omarchy panel
+        // (set-backend, then install-config --apply) keep app routing.
+        if state.active {
+            for w in control::set_active(backend, &mut state, true)? {
+                eprintln!("⚠  {w}");
+            }
+            warn_if_filters_missing(backend, &state);
+            println!("✓ Routes and default source re-applied");
         }
     } else {
         println!("  Restart PipeWire to apply: broadcast-ctl install-config --apply");
@@ -789,16 +820,8 @@ fn write_deepfilter_configs(conf_dir: &std::path::Path) -> Result<()> {
     Ok(())
 }
 
-fn write_maxine_systemd_env(conf_dir: &std::path::Path) -> Result<()> {
-    let home = std::env::var("HOME").unwrap_or_else(|_| "/tmp".into());
-    let user_systemd_dir = std::path::PathBuf::from(&home).join(".config/systemd/user");
-    let dropin_dir = user_systemd_dir.join("pipewire.service.d");
-    let script_path = user_systemd_dir.join("generate_maxine_env.sh");
-    let dropin_path = dropin_dir.join("maxine-env.conf");
-
-    std::fs::create_dir_all(&dropin_dir)?;
-
-    let script = r#"#!/bin/sh
+/// Run by PipeWire's ExecStartPre to write the env file its service loads.
+const MAXINE_ENV_SCRIPT: &str = r#"#!/bin/sh
 set -eu
 
 SDK_DIR="${NVAFX_SDK:-$HOME/.local/share/nvidia-maxine-sdk/current}"
@@ -833,7 +856,10 @@ for dir in "$HOME/.local/lib/ladspa" /usr/lib/ladspa /usr/lib64/ladspa /usr/lib;
 done
 
 LD_LIBRARY_PATH_VALUE=""
-for dir in "$SDK_DIR/nvafx/lib" "$SDK_DIR/features/denoiser/lib" "$SDK_DIR/external/cuda/lib"; do
+# Every feature's lib/ must be here: NvAFX_CreateEffect resolves a feature's
+# .so through the loader and reports EFFECT_NOT_AVAILABLE (status 6) when it
+# can't find it.
+for dir in "$SDK_DIR/nvafx/lib" "$SDK_DIR/features/denoiser/lib" "$SDK_DIR/features/dereverb_denoiser/lib" "$SDK_DIR/external/cuda/lib"; do
   if [ -d "$dir" ]; then
     LD_LIBRARY_PATH_VALUE="$(append_path "$LD_LIBRARY_PATH_VALUE" "$dir")"
   fi
@@ -865,13 +891,22 @@ chmod 644 "$ENV_FILE"
 printf 'WROTE %s\n' "$ENV_FILE"
 "#;
 
+fn write_maxine_systemd_env() -> Result<()> {
+    let home = std::env::var("HOME").unwrap_or_else(|_| "/tmp".into());
+    let user_systemd_dir = std::path::PathBuf::from(&home).join(".config/systemd/user");
+    let dropin_dir = user_systemd_dir.join("pipewire.service.d");
+    let script_path = user_systemd_dir.join("generate_maxine_env.sh");
+    let dropin_path = dropin_dir.join("maxine-env.conf");
+
+    std::fs::create_dir_all(&dropin_dir)?;
+
     let dropin = r#"[Service]
 # Generate Maxine paths dynamically and keep the env file optional.
 ExecStartPre=-%h/.config/systemd/user/generate_maxine_env.sh
 EnvironmentFile=-%h/.config/systemd/user/pipewire-maxine.env
 "#;
 
-    std::fs::write(&script_path, script)?;
+    std::fs::write(&script_path, MAXINE_ENV_SCRIPT)?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -886,7 +921,6 @@ EnvironmentFile=-%h/.config/systemd/user/pipewire-maxine.env
         script_path.display()
     );
     println!("  Wrote PipeWire user drop-in: {}", dropin_path.display());
-    let _ = conf_dir;
     Ok(())
 }
 
@@ -951,10 +985,23 @@ fn resolve_maxine_plugin() -> Result<String> {
     )
 }
 
-fn write_maxine_configs(conf_dir: &std::path::Path, intensity: f32) -> Result<()> {
+/// Write the Maxine filter chain configs. `load` puts them in
+/// pipewire.conf.d, where PipeWire loads them (and the model into VRAM) on
+/// its next start; otherwise they're parked in maxine.saved for
+/// `broadcast-ctl on` to move into place. Writing into pipewire.conf.d while
+/// broadcast is off would load the model the next time PipeWire restarts,
+/// with nothing to unload it again.
+fn write_maxine_configs(intensity: f32, load: bool) -> Result<()> {
     let _plugin_path = resolve_maxine_plugin()?;
     let maxine_nodes = NodeNames::for_backend(Backend::Maxine);
-    write_maxine_systemd_env(conf_dir)?;
+    let (conf_d, saved) = broadcast_core::pipewire::maxine_conf_dirs();
+    let (target, other) = if load {
+        (conf_d, saved)
+    } else {
+        (saved, conf_d)
+    };
+    std::fs::create_dir_all(&target)?;
+    write_maxine_systemd_env()?;
 
     let input_conf = format!(
         r#"context.modules = [
@@ -1036,11 +1083,72 @@ fn write_maxine_configs(conf_dir: &std::path::Path, intensity: f32) -> Result<()
         output_playback = maxine_nodes.output_playback,
     );
 
-    std::fs::write(conf_dir.join("50-maxine-input.conf"), input_conf)?;
-    std::fs::write(conf_dir.join("50-maxine-output.conf"), output_conf)?;
+    for (name, content) in [
+        ("50-maxine-input.conf", &input_conf),
+        ("50-maxine-output.conf", &output_conf),
+    ] {
+        std::fs::write(target.join(name), content)?;
+        // Drop the copy in the other location so a later enable/disable
+        // can't move a stale one over this one.
+        let _ = std::fs::remove_file(other.join(name));
+    }
     // Remove DeepFilter configs to avoid both loading simultaneously
-    let _ = std::fs::remove_file(conf_dir.join("50-deepfilter-input.conf"));
-    let _ = std::fs::remove_file(conf_dir.join("50-deepfilter-output.conf"));
+    let (conf_d, _) = broadcast_core::pipewire::maxine_conf_dirs();
+    let _ = std::fs::remove_file(conf_d.join("50-deepfilter-input.conf"));
+    let _ = std::fs::remove_file(conf_d.join("50-deepfilter-output.conf"));
     println!("  Wrote NVIDIA Maxine config (GPU-accelerated noise suppression)");
+    if !load {
+        println!("  Broadcast is OFF — Maxine stays unloaded until 'broadcast-ctl on'");
+    }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_service_unit_never_turns_broadcast_off_on_stop() {
+        let unit = service_unit("/usr/bin/broadcast-ctl");
+        assert!(unit.contains("ExecStart=/usr/bin/broadcast-ctl apply"));
+        assert!(
+            !unit.contains("ExecStop"),
+            "stopping at logout must not persist OFF"
+        );
+    }
+
+    #[test]
+    fn test_read_only_commands_skip_the_lock() {
+        // The bar polls `status --json` every 5 s; it must never queue
+        // behind a toggle that is restarting PipeWire.
+        assert!(!Commands::Status {
+            ironbar: false,
+            json: true
+        }
+        .mutates());
+        assert!(!Commands::Apps { json: true }.mutates());
+        assert!(!Commands::Devices { json: true }.mutates());
+        assert!(Commands::Toggle.mutates());
+        assert!(Commands::SetIntensity { percent: 50.0 }.mutates());
+    }
+
+    #[test]
+    fn test_maxine_env_puts_every_feature_lib_on_the_loader_path() {
+        // Without dereverb_denoiser's lib dir, NvAFX_CreateEffect fails
+        // with status 6 for it on every GPU, not only Blackwell.
+        for dir in [
+            "$SDK_DIR/nvafx/lib",
+            "$SDK_DIR/features/denoiser/lib",
+            "$SDK_DIR/features/dereverb_denoiser/lib",
+            "$SDK_DIR/external/cuda/lib",
+        ] {
+            assert!(MAXINE_ENV_SCRIPT.contains(dir), "missing {dir}");
+        }
+    }
+
+    #[test]
+    fn test_cli_parses_set_intensity() {
+        let cli = Cli::try_parse_from(["broadcast-ctl", "set-intensity", "40"]).unwrap();
+        assert!(matches!(cli.command, Commands::SetIntensity { percent } if percent == 40.0));
+    }
 }

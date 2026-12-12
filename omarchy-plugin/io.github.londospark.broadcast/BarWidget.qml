@@ -87,7 +87,9 @@ BarWidget {
           + " · " + Model.healthLabel(root.status))
       : "Broadcast"
     onPressed: function(buttonCode) {
-      if (buttonCode === Qt.MiddleButton) toggleProc.running = true
+      // A toggle can take seconds (Maxine restarts PipeWire); ignore
+      // repeat clicks until it finishes rather than queueing a flip back.
+      if (buttonCode === Qt.MiddleButton) { if (!toggleProc.running) toggleProc.running = true }
       else root.toggle()
     }
   }

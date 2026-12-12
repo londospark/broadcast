@@ -136,9 +136,10 @@ which one it ends up running via `journalctl --user -u pipewire | grep
 broadcast-maxine`. Set `NVAFX_EFFECT=denoiser` to skip `dereverb_denoiser`
 even when present.
 
-On SM 120 (Blackwell) `dereverb_denoiser` is skipped automatically because
-the SDK returns `EFFECT_NOT_AVAILABLE` there. Set
-`NVAFX_EFFECT=dereverb_denoiser` to force the attempt anyway.
+If `dereverb_denoiser` fails with `NvAFX_CreateEffect failed: 6`
+(`EFFECT_NOT_AVAILABLE`), its `features/dereverb_denoiser/lib` directory
+isn't on PipeWire's `LD_LIBRARY_PATH`. Re-run `broadcast-ctl
+install-config --apply`, which writes an env script that includes it.
 
 ### Startup latency and the effect cache
 
