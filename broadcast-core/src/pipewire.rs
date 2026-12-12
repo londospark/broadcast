@@ -382,6 +382,48 @@ pub fn set_maxine_enabled(enabled: bool) -> Result<bool> {
     Ok(true)
 }
 
+/// Contents of the env file that tells the Maxine plugin which effect to
+/// load (see NVAFX_EFFECT in maxine_ladspa.c). Kept apart from the
+/// generated pipewire-maxine.env, which its ExecStartPre script rewrites
+/// on every PipeWire start.
+pub fn maxine_effect_env(dereverb: bool) -> String {
+    let effect = if dereverb {
+        "dereverb_denoiser"
+    } else {
+        "denoiser"
+    };
+    format!("NVAFX_EFFECT={effect}\n")
+}
+
+/// PipeWire's systemd drop-in: generate the Maxine paths before each start
+/// and load them, plus the effect choice. Both env files are optional.
+pub const MAXINE_ENV_DROPIN: &str = r#"[Service]
+# Generate Maxine paths dynamically and keep the env file optional.
+ExecStartPre=-%h/.config/systemd/user/generate_maxine_env.sh
+EnvironmentFile=-%h/.config/systemd/user/pipewire-maxine.env
+# Written by `broadcast-ctl set-dereverb`: which Maxine effect to load.
+EnvironmentFile=-%h/.config/systemd/user/pipewire-maxine-effect.env
+"#;
+
+fn user_systemd_dir() -> std::path::PathBuf {
+    let home = std::env::var("HOME").unwrap_or_else(|_| "/tmp".into());
+    std::path::PathBuf::from(home).join(".config/systemd/user")
+}
+
+/// Write the effect env file and the drop-in that loads it. Takes effect
+/// at PipeWire's next start.
+pub fn write_maxine_effect(dereverb: bool) -> Result<()> {
+    let dir = user_systemd_dir();
+    let dropin_dir = dir.join("pipewire.service.d");
+    std::fs::create_dir_all(&dropin_dir)?;
+    std::fs::write(
+        dir.join("pipewire-maxine-effect.env"),
+        maxine_effect_env(dereverb),
+    )?;
+    std::fs::write(dropin_dir.join("maxine-env.conf"), MAXINE_ENV_DROPIN)?;
+    Ok(())
+}
+
 /// Restart the PipeWire user services, best-effort.
 pub fn restart_pipewire() {
     // install-config rewrites PipeWire's systemd drop-in, so pick that up.
@@ -1007,5 +1049,22 @@ mod tests {
         }
         let devices = parse_sources_as_devices(&sources);
         assert_eq!(devices.len(), 1);
+    }
+
+    #[test]
+    fn test_maxine_effect_env_names_the_plugin_effect() {
+        assert_eq!(maxine_effect_env(true), "NVAFX_EFFECT=dereverb_denoiser\n");
+        assert_eq!(maxine_effect_env(false), "NVAFX_EFFECT=denoiser\n");
+    }
+
+    #[test]
+    fn test_dropin_loads_the_effect_env_after_the_generated_one() {
+        let generated = MAXINE_ENV_DROPIN
+            .find("EnvironmentFile=-%h/.config/systemd/user/pipewire-maxine.env")
+            .expect("generated env");
+        let effect = MAXINE_ENV_DROPIN
+            .find("EnvironmentFile=-%h/.config/systemd/user/pipewire-maxine-effect.env")
+            .expect("effect env, optional");
+        assert!(generated < effect);
     }
 }

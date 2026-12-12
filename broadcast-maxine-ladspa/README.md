@@ -134,7 +134,15 @@ A candidate's model file existing on disk doesn't guarantee the SDK will
 actually initialise it (this varies by SDK/GPU generation); the plugin logs
 which one it ends up running via `journalctl --user -u pipewire | grep
 broadcast-maxine`. Set `NVAFX_EFFECT=denoiser` to skip `dereverb_denoiser`
-even when present.
+even when present; `broadcast-ctl set-dereverb off` does that for you
+(through `~/.config/systemd/user/pipewire-maxine-effect.env`). Which one
+is lighter depends on the GPU. Measured PipeWire VRAM, mic chain alone /
+mic and speaker chains:
+
+| GPU | dereverb_denoiser | denoiser |
+|---|---|---|
+| RTX 4070 Laptop (SM 89) | 644 / 1120 MiB | 744 / 1340 MiB |
+| RTX 5080 (SM 120) | 1436 / 2572 MiB | 872 / 1418 MiB |
 
 If `dereverb_denoiser` fails with `NvAFX_CreateEffect failed: 6`
 (`EFFECT_NOT_AVAILABLE`), its `features/dereverb_denoiser/lib` directory

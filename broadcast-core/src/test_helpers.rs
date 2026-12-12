@@ -1,4 +1,4 @@
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 
 use anyhow::Result;
@@ -31,6 +31,10 @@ pub struct MockBackend {
     pub maxine_enabled_calls: RefCell<Vec<bool>>,
     /// When set, set_maxine_enabled fails with this message.
     pub maxine_enable_error: RefCell<Option<String>>,
+    /// Tracks the `dereverb` argument of each set_maxine_effect call.
+    pub maxine_effect_calls: RefCell<Vec<bool>>,
+    /// Counts restart_pipewire calls.
+    pub restarts: Cell<u32>,
 }
 
 impl MockBackend {
@@ -110,5 +114,15 @@ impl PipeWireBackend for MockBackend {
             Some(msg) => anyhow::bail!("{msg}"),
             None => Ok(true),
         }
+    }
+
+    fn set_maxine_effect(&self, dereverb: bool) -> Result<()> {
+        self.maxine_effect_calls.borrow_mut().push(dereverb);
+        Ok(())
+    }
+
+    fn restart_pipewire(&self) -> Result<()> {
+        self.restarts.set(self.restarts.get() + 1);
+        Ok(())
     }
 }

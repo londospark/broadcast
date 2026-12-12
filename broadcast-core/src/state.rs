@@ -44,6 +44,10 @@ fn default_maxine_intensity() -> f32 {
     1.0
 }
 
+fn default_true() -> bool {
+    true
+}
+
 /// The noise suppression backend to use.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "lowercase")]
@@ -172,6 +176,12 @@ pub struct BroadcastState {
     /// Stored as a value in [0.0, 1.0]; defaults to 1.0.
     #[serde(default = "default_maxine_intensity")]
     pub maxine_intensity: f32,
+    /// Maxine runs dereverb_denoiser (noise and room echo) when true, the
+    /// plain denoiser when false. What that costs depends on the GPU: with
+    /// both chains, 2.5 GB vs 1.4 GB on an RTX 5080 (SM 120), but 1.1 GB vs
+    /// 1.3 GB on an RTX 4070 Laptop (SM 89), where dereverb is the smaller.
+    #[serde(default = "default_true")]
+    pub maxine_dereverb: bool,
     /// Preferred output sink node.name (None = auto-detect first hardware sink)
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub preferred_output_sink: Option<String>,
@@ -189,6 +199,7 @@ impl Default for BroadcastState {
             nodes: NodeNames::default(),
             backend: Backend::default(),
             maxine_intensity: default_maxine_intensity(),
+            maxine_dereverb: true,
             preferred_output_sink: None,
             preferred_input_source: None,
         }
@@ -678,6 +689,26 @@ mod tests {
         let json = r#"{"active":true,"default_route":"direct"}"#;
         let s: BroadcastState = serde_json::from_str(json).unwrap();
         assert_eq!(s.maxine_intensity, 1.0);
+    }
+
+    #[test]
+    fn test_maxine_dereverb_defaults_on_for_existing_state_files() {
+        // State written before the option existed keeps the effect it had.
+        let json = r#"{"active":true,"default_route":"direct"}"#;
+        let s: BroadcastState = serde_json::from_str(json).unwrap();
+        assert!(s.maxine_dereverb);
+        assert!(BroadcastState::default().maxine_dereverb);
+    }
+
+    #[test]
+    fn test_maxine_dereverb_round_trips() {
+        let s = BroadcastState {
+            maxine_dereverb: false,
+            ..Default::default()
+        };
+        let back: BroadcastState =
+            serde_json::from_str(&serde_json::to_string(&s).unwrap()).unwrap();
+        assert!(!back.maxine_dereverb);
     }
 
     // ── save atomicity ─────────────────────────────────────────────────

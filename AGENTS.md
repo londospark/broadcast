@@ -273,8 +273,8 @@ every push; a push missing `.SRCINFO` in the same commit is rejected.
   segfaults at process exit.
 - **Unloading Maxine = restarting PipeWire.** Because of that cache (and
   the CUDA context it keeps), the model's VRAM — ~650 MiB for the mic
-  chain, ~1.1 GB with mic and output both used (SM 89, dereverb_denoiser)
-  — only goes back when the PipeWire daemon
+  chain, ~1.1 GB with mic and output both used (SM 89, dereverb_denoiser;
+  2.5 GB on SM 120) — only goes back when the PipeWire daemon
   exits. `pipewire::set_maxine_enabled(false)` parks the 50-maxine-*.conf
   files in `~/.config/pipewire/maxine.saved` and restarts PipeWire whenever
   broadcast is off or on another backend. It also restarts when nothing

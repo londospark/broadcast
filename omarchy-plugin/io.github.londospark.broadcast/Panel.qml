@@ -27,6 +27,8 @@ Panel {
   readonly property string backendValue: status ? status.backend : "deepfilter"
   readonly property bool maxineAvailable: !!(status && status.maxine_available)
   readonly property real intensity: status && status.maxine_intensity !== undefined ? status.maxine_intensity : 1.0
+  // Older broadcast-ctl doesn't report it; it always ran dereverb.
+  readonly property bool dereverb: !status || status.maxine_dereverb === undefined || !!status.maxine_dereverb
   readonly property string healthText: Model.healthLabel(status)
   readonly property color healthColor: !active
     ? Qt.darker(root.barForeground, 1.6)
@@ -304,6 +306,51 @@ Panel {
                 value: root.intensity
                 onReleased: function(v) {
                   root.runActions([["broadcast-ctl", "set-intensity", String(Math.round(v * 100))]], "Intensity → " + Math.round(v * 100) + "%")
+                }
+              }
+
+              // Dereverb costs over 1 GB of extra VRAM on some GPUs.
+              Item {
+                width: parent.width
+                implicitHeight: Math.max(dereverbText.implicitHeight, dereverbSwitch.implicitHeight)
+
+                Column {
+                  id: dereverbText
+                  anchors.left: parent.left
+                  anchors.right: dereverbSwitch.left
+                  anchors.rightMargin: Style.space(8)
+                  anchors.verticalCenter: parent.verticalCenter
+                  spacing: Style.space(2)
+
+                  Text {
+                    textFormat: Text.PlainText
+                    text: "Remove room echo"
+                    color: root.barForeground
+                    font.family: root.bar ? root.bar.fontFamily : Style.font.family
+                    font.pixelSize: Style.font.body
+                  }
+                  Text {
+                    textFormat: Text.PlainText
+                    width: parent.width
+                    text: "Uses much more GPU memory on some cards"
+                    color: Qt.darker(root.barForeground, 1.4)
+                    font.family: root.bar ? root.bar.fontFamily : Style.font.family
+                    font.pixelSize: Style.font.caption
+                    wrapMode: Text.WordWrap
+                  }
+                }
+
+                ToggleSwitch {
+                  id: dereverbSwitch
+                  anchors.right: parent.right
+                  anchors.verticalCenter: parent.verticalCenter
+                  checked: root.dereverb
+                  busy: root.actionBusy
+                  foreground: root.barForeground
+                  onToggled: root.runActions(
+                    [["broadcast-ctl", "set-dereverb", root.dereverb ? "off" : "on"]],
+                    root.dereverb ? "Echo removal off… (PipeWire will restart)" : "Echo removal on… (PipeWire will restart)"
+                  )
                 }
               }
             }

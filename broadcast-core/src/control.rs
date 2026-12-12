@@ -61,6 +61,26 @@ pub fn switch_backend(
     }
 }
 
+/// Choose dereverb_denoiser (`true`) or the plain denoiser for Maxine.
+/// The plugin picks its effect from PipeWire's environment at startup, so
+/// while Maxine is loaded this restarts PipeWire and re-applies routes and
+/// the default source (returned as warnings if they fail). Otherwise the
+/// choice is recorded for Maxine's next load. Sets `state.maxine_dereverb`.
+pub fn set_dereverb(
+    backend: &dyn PipeWireBackend,
+    state: &mut BroadcastState,
+    dereverb: bool,
+) -> Result<Vec<String>> {
+    backend.set_maxine_effect(dereverb)?;
+    let changed = state.maxine_dereverb != dereverb;
+    state.maxine_dereverb = dereverb;
+    if changed && state.active && state.backend == Backend::Maxine {
+        backend.restart_pipewire()?;
+        return set_active(backend, state, true);
+    }
+    Ok(Vec::new())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -167,6 +187,52 @@ mod tests {
             let mut state = BroadcastState::default();
             switch_backend(&backend, &mut state, to).unwrap();
             assert_eq!(*backend.maxine_enabled_calls.borrow(), vec![expected]);
+        }
+    }
+
+    #[test]
+    fn test_set_dereverb_while_maxine_runs_restarts_and_reapplies() {
+        let backend = backend_with_hw_sink();
+        let mut state = BroadcastState::default();
+        state.set_backend(Backend::Maxine);
+
+        let warnings = set_dereverb(&backend, &mut state, false).unwrap();
+
+        assert!(warnings.is_empty(), "{warnings:?}");
+        assert!(!state.maxine_dereverb);
+        assert_eq!(*backend.maxine_effect_calls.borrow(), vec![false]);
+        assert_eq!(backend.restarts.get(), 1);
+        // Routes and the clean mic come back after the restart.
+        assert_eq!(*backend.set_default_sources.borrow(), vec!["maxine_mic"]);
+    }
+
+    #[test]
+    fn test_set_dereverb_unchanged_does_not_restart() {
+        let backend = MockBackend::new();
+        let mut state = BroadcastState::default();
+        state.set_backend(Backend::Maxine);
+
+        set_dereverb(&backend, &mut state, true).unwrap();
+
+        assert_eq!(*backend.maxine_effect_calls.borrow(), vec![true]);
+        assert_eq!(backend.restarts.get(), 0);
+    }
+
+    #[test]
+    fn test_set_dereverb_while_off_or_on_deepfilter_waits_for_next_load() {
+        let off = BroadcastState {
+            active: false,
+            backend: Backend::Maxine,
+            ..Default::default()
+        };
+        let deepfilter = BroadcastState::default();
+        for mut state in [off, deepfilter] {
+            let backend = MockBackend::new();
+            set_dereverb(&backend, &mut state, false).unwrap();
+            assert!(!state.maxine_dereverb);
+            assert_eq!(*backend.maxine_effect_calls.borrow(), vec![false]);
+            assert_eq!(backend.restarts.get(), 0);
+            assert!(backend.set_default_sources.borrow().is_empty());
         }
     }
 }

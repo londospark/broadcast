@@ -130,6 +130,9 @@ broadcast-ctl apply               # Re-apply saved routing preferences
 broadcast-ctl devices             # List available audio devices
 broadcast-ctl set-device output <name>  # Set preferred output device
 broadcast-ctl set-device input <name>   # Set preferred input device
+broadcast-ctl set-intensity 80    # Maxine: suppression strength, 0-100
+broadcast-ctl set-dereverb off    # Maxine: denoise only, no room-echo removal
+                                  #   (less VRAM on some GPUs; restarts PipeWire)
 broadcast-ctl --version           # Show version
 ```
 

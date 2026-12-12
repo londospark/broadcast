@@ -335,6 +335,16 @@ impl BroadcastWindow {
         intensity_row.set_visible(state.backend == Backend::Maxine);
         device_group.add(&intensity_row);
 
+        // Dereverb costs over 1 GB of extra VRAM on some GPUs (RTX 5080),
+        // so it can go.
+        let dereverb_row = adw::SwitchRow::builder()
+            .title("Remove room echo")
+            .subtitle("Dereverb as well as denoise. On some GPUs this uses much more memory.")
+            .active(state.maxine_dereverb)
+            .build();
+        dereverb_row.set_visible(state.backend == Backend::Maxine);
+        device_group.add(&dereverb_row);
+
         content.append(&device_group);
 
         // App list section
@@ -516,6 +526,7 @@ impl BroadcastWindow {
         // PipeWire), so the model doesn't hold VRAM until install-config.
         let win = self.clone();
         let intensity_row_clone = intensity_row.clone();
+        let dereverb_row_clone = dereverb_row.clone();
         backend_combo.connect_selected_notify(move |combo| {
             let new_backend = match combo.selected() {
                 1 => Backend::Maxine,
@@ -530,6 +541,7 @@ impl BroadcastWindow {
             }
             combo.set_sensitive(false);
             intensity_row_clone.set_visible(new_backend == Backend::Maxine);
+            dereverb_row_clone.set_visible(new_backend == Backend::Maxine);
             let combo = combo.clone();
             win.run_locked(
                 move |state| control::switch_backend(&RealBackend, state, new_backend),
@@ -572,6 +584,30 @@ impl BroadcastWindow {
                     );
                 });
             pending.set(Some(id));
+        });
+
+        // Connect dereverb switch. While Maxine runs this restarts PipeWire
+        // (the effect is chosen at load), so it runs off the main thread.
+        let win = self.clone();
+        dereverb_row.connect_active_notify(move |row| {
+            let enabled = row.is_active();
+            row.set_sensitive(false);
+            let row = row.clone();
+            win.run_locked(
+                move |state| control::set_dereverb(&RealBackend, state, enabled),
+                move |win, result| {
+                    row.set_sensitive(true);
+                    match result {
+                        Ok(warnings) => {
+                            for w in warnings {
+                                win.show_toast(&w);
+                            }
+                        }
+                        Err(e) => win.show_toast(&format!("Dereverb error: {e}")),
+                    }
+                    win.refresh_health();
+                },
+            );
         });
 
         // Connect Fix button

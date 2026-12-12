@@ -43,6 +43,11 @@ pub trait PipeWireBackend {
     /// Load or unload the Maxine filter chains; returns true when PipeWire
     /// was restarted. See `pipewire::set_maxine_enabled`.
     fn set_maxine_enabled(&self, enabled: bool) -> Result<bool>;
+    /// Record which Maxine effect to load (dereverb_denoiser or the plain
+    /// denoiser). Takes effect at PipeWire's next start.
+    fn set_maxine_effect(&self, dereverb: bool) -> Result<()>;
+    /// Restart PipeWire and wait for a hardware sink to come back.
+    fn restart_pipewire(&self) -> Result<()>;
 }
 
 /// Real implementation that shells out to pw-dump, pactl, pw-cli, wpctl.
@@ -189,5 +194,15 @@ impl PipeWireBackend for RealBackend {
 
     fn set_maxine_enabled(&self, enabled: bool) -> Result<bool> {
         pipewire::set_maxine_enabled(enabled)
+    }
+
+    fn set_maxine_effect(&self, dereverb: bool) -> Result<()> {
+        pipewire::write_maxine_effect(dereverb)
+    }
+
+    fn restart_pipewire(&self) -> Result<()> {
+        pipewire::restart_pipewire();
+        pipewire::wait_for_hardware_sink();
+        Ok(())
     }
 }

@@ -93,6 +93,23 @@ enum Commands {
         /// Intensity percentage, 0 (off) to 100 (maximum)
         percent: f32,
     },
+    /// Turn Maxine's room-echo removal on or off. Off runs the plain
+    /// denoiser, which needs less VRAM on some GPUs (about 1.1 GB less on an
+    /// RTX 5080). Restarts PipeWire if Maxine is running, since the effect
+    /// is chosen when the model loads.
+    SetDereverb {
+        /// "on" or "off"
+        #[arg(value_parser = parse_on_off, action = clap::ArgAction::Set)]
+        enabled: bool,
+    },
+}
+
+fn parse_on_off(s: &str) -> Result<bool, String> {
+    match s.to_ascii_lowercase().as_str() {
+        "on" | "true" | "1" | "yes" => Ok(true),
+        "off" | "false" | "0" | "no" => Ok(false),
+        _ => Err(format!("expected 'on' or 'off', got '{s}'")),
+    }
 }
 
 impl Commands {
@@ -136,6 +153,7 @@ fn main() -> Result<()> {
         Commands::SetBackend { backend: name } => cmd_set_backend(&backend, &name)?,
         Commands::InstallConfig { apply } => cmd_install_config(&backend, apply)?,
         Commands::SetIntensity { percent } => cmd_set_intensity(&backend, percent)?,
+        Commands::SetDereverb { enabled } => cmd_set_dereverb(&backend, enabled)?,
     }
     Ok(())
 }
@@ -182,6 +200,7 @@ fn cmd_status(backend: &dyn PipeWireBackend, ironbar: bool, json: bool) -> Resul
             "issues": health.issues,
             "default_route": state.default_route,
             "maxine_intensity": state.maxine_intensity,
+            "maxine_dereverb": state.maxine_dereverb,
             "maxine_available": broadcast_core::is_maxine_available(),
             "pipewire_holds_gpu": broadcast_core::pipewire::pipewire_holds_gpu(),
             "app_routes": state.app_routes,
@@ -216,6 +235,16 @@ fn cmd_status(backend: &dyn PipeWireBackend, ironbar: bool, json: bool) -> Resul
         let health_str = if health.is_ok() { "OK" } else { "degraded" };
         println!("Broadcast: {status}");
         println!("Backend:   {}", state.backend);
+        if state.backend == Backend::Maxine {
+            println!(
+                "Effect:    {}",
+                if state.maxine_dereverb {
+                    "denoise + dereverb"
+                } else {
+                    "denoise only"
+                }
+            );
+        }
         println!("Filters:   {filter_status}");
         println!("Health:    {health_str}");
         println!(
@@ -694,7 +723,7 @@ fn cmd_set_intensity(backend: &dyn PipeWireBackend, percent: f32) -> Result<()> 
     );
 
     if state.backend == Backend::Maxine {
-        write_maxine_configs(state.maxine_intensity, state.active)?;
+        write_maxine_configs(&state)?;
         if state.active {
             match filter::apply_maxine_intensity(backend, &state) {
                 Ok(0) => eprintln!("Maxine chains not running — applies when they load."),
@@ -716,7 +745,7 @@ fn cmd_install_config(backend: &dyn PipeWireBackend, apply: bool) -> Result<()> 
 
     match state.backend {
         Backend::DeepFilter => write_deepfilter_configs(&conf_dir)?,
-        Backend::Maxine => write_maxine_configs(state.maxine_intensity, state.active)?,
+        Backend::Maxine => write_maxine_configs(&state)?,
     }
 
     write_wireplumber_default_source(state.filtered_source_name())?;
@@ -724,26 +753,65 @@ fn cmd_install_config(backend: &dyn PipeWireBackend, apply: bool) -> Result<()> 
     println!("✓ Filter chain configs written to {}", conf_dir.display());
 
     if apply {
-        eprintln!("Restarting PipeWire...");
-        broadcast_core::pipewire::restart_pipewire();
-        broadcast_core::pipewire::wait_for_hardware_sink();
-        println!("✓ PipeWire restarted");
-        // A restart drops every stream back onto the default sink and
-        // renumbers the nodes, so put broadcast back the way it was: routes,
-        // the clean mic as default, and the filter's on/off control. This is
-        // also what makes a backend switch from the Omarchy panel
-        // (set-backend, then install-config --apply) keep app routing.
-        if state.active {
-            for w in control::set_active(backend, &mut state, true)? {
-                eprintln!("⚠  {w}");
-            }
-            warn_if_filters_missing(backend, &state);
-            println!("✓ Routes and default source re-applied");
-        }
+        restart_and_reapply(backend, &mut state)?;
     } else {
         println!("  Restart PipeWire to apply: broadcast-ctl install-config --apply");
     }
 
+    Ok(())
+}
+
+/// Restart PipeWire and put broadcast back the way it was. A restart drops
+/// every stream back onto the default sink and renumbers the nodes, so
+/// routes, the clean mic as default and the filter's on/off control are
+/// re-applied. This is also what makes a backend switch from the Omarchy
+/// panel (set-backend, then install-config --apply) keep app routing.
+fn restart_and_reapply(backend: &dyn PipeWireBackend, state: &mut BroadcastState) -> Result<()> {
+    eprintln!("Restarting PipeWire...");
+    broadcast_core::pipewire::restart_pipewire();
+    broadcast_core::pipewire::wait_for_hardware_sink();
+    println!("✓ PipeWire restarted");
+    if state.active {
+        for w in control::set_active(backend, state, true)? {
+            eprintln!("⚠  {w}");
+        }
+        warn_if_filters_missing(backend, state);
+        println!("✓ Routes and default source re-applied");
+    }
+    Ok(())
+}
+
+/// Choose dereverb_denoiser or the plain denoiser for Maxine. The plugin
+/// reads NVAFX_EFFECT when it creates the effect, so a running Maxine chain
+/// only switches on a PipeWire restart; that happens here when Maxine is
+/// loaded, and otherwise the choice waits for its next load.
+fn cmd_set_dereverb(backend: &dyn PipeWireBackend, enabled: bool) -> Result<()> {
+    let mut state = BroadcastState::load()?;
+    let restarts =
+        enabled != state.maxine_dereverb && state.active && state.backend == Backend::Maxine;
+    if restarts {
+        // Bring the configs and the env generator up to date first, so
+        // the restart loads what this version writes.
+        let mut next = state.clone();
+        next.maxine_dereverb = enabled;
+        write_maxine_configs(&next)?;
+        eprintln!("Restarting PipeWire to reload Maxine...");
+    }
+    for w in control::set_dereverb(backend, &mut state, enabled)? {
+        eprintln!("⚠  {w}");
+    }
+    state.save()?;
+    eprintln!(
+        "Maxine effect: {}",
+        if enabled {
+            "denoise + dereverb"
+        } else {
+            "denoise only"
+        }
+    );
+    if !restarts && state.backend == Backend::Maxine && !state.active {
+        eprintln!("Applies the next time broadcast turns on.");
+    }
     Ok(())
 }
 
@@ -891,7 +959,7 @@ chmod 644 "$ENV_FILE"
 printf 'WROTE %s\n' "$ENV_FILE"
 "#;
 
-fn write_maxine_systemd_env() -> Result<()> {
+fn write_maxine_systemd_env(dereverb: bool) -> Result<()> {
     let home = std::env::var("HOME").unwrap_or_else(|_| "/tmp".into());
     let user_systemd_dir = std::path::PathBuf::from(&home).join(".config/systemd/user");
     let dropin_dir = user_systemd_dir.join("pipewire.service.d");
@@ -899,12 +967,6 @@ fn write_maxine_systemd_env() -> Result<()> {
     let dropin_path = dropin_dir.join("maxine-env.conf");
 
     std::fs::create_dir_all(&dropin_dir)?;
-
-    let dropin = r#"[Service]
-# Generate Maxine paths dynamically and keep the env file optional.
-ExecStartPre=-%h/.config/systemd/user/generate_maxine_env.sh
-EnvironmentFile=-%h/.config/systemd/user/pipewire-maxine.env
-"#;
 
     std::fs::write(&script_path, MAXINE_ENV_SCRIPT)?;
     #[cfg(unix)]
@@ -914,7 +976,8 @@ EnvironmentFile=-%h/.config/systemd/user/pipewire-maxine.env
         perms.set_mode(0o755);
         std::fs::set_permissions(&script_path, perms)?;
     }
-    std::fs::write(&dropin_path, dropin)?;
+    // Writes the drop-in that loads both env files.
+    broadcast_core::pipewire::write_maxine_effect(dereverb)?;
 
     println!(
         "  Wrote Maxine PipeWire env helper: {}",
@@ -991,7 +1054,9 @@ fn resolve_maxine_plugin() -> Result<String> {
 /// `broadcast-ctl on` to move into place. Writing into pipewire.conf.d while
 /// broadcast is off would load the model the next time PipeWire restarts,
 /// with nothing to unload it again.
-fn write_maxine_configs(intensity: f32, load: bool) -> Result<()> {
+fn write_maxine_configs(state: &BroadcastState) -> Result<()> {
+    let intensity = state.maxine_intensity;
+    let load = state.active;
     let _plugin_path = resolve_maxine_plugin()?;
     let maxine_nodes = NodeNames::for_backend(Backend::Maxine);
     let (conf_d, saved) = broadcast_core::pipewire::maxine_conf_dirs();
@@ -1001,7 +1066,7 @@ fn write_maxine_configs(intensity: f32, load: bool) -> Result<()> {
         (saved, conf_d)
     };
     std::fs::create_dir_all(&target)?;
-    write_maxine_systemd_env()?;
+    write_maxine_systemd_env(state.maxine_dereverb)?;
 
     let input_conf = format!(
         r#"context.modules = [
@@ -1144,6 +1209,16 @@ mod tests {
         ] {
             assert!(MAXINE_ENV_SCRIPT.contains(dir), "missing {dir}");
         }
+    }
+
+    #[test]
+    fn test_cli_parses_set_dereverb() {
+        for (arg, want) in [("on", true), ("off", false), ("OFF", false)] {
+            let cli = Cli::try_parse_from(["broadcast-ctl", "set-dereverb", arg]).unwrap();
+            assert!(matches!(cli.command, Commands::SetDereverb { enabled } if enabled == want));
+        }
+        assert!(Cli::try_parse_from(["broadcast-ctl", "set-dereverb", "maybe"]).is_err());
+        assert!(Commands::SetDereverb { enabled: false }.mutates());
     }
 
     #[test]
