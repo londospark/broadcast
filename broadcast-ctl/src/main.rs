@@ -815,17 +815,30 @@ fn cmd_set_dereverb(backend: &dyn PipeWireBackend, enabled: bool) -> Result<()> 
     Ok(())
 }
 
-/// PipeWire output loopback config: creates `broadcast_filter_sink` as a
-/// virtual sink that passes audio through to real hardware without any
-/// processing.  We deliberately do NOT apply a denoiser here — voice
-/// denoisers treat music/game audio as noise and effectively mute it.
-/// Denoising is done only on the microphone (input) side.
-const OUTPUT_LOOPBACK_CONF: &str = r#"context.modules = [
+/// PipeWire output filter-chain config: runs the stereo DeepFilterNet plugin
+/// on app audio routed through `broadcast_filter_sink`.
+const DEEPFILTER_OUTPUT_CONF: &str = r#"context.modules = [
   {
-    name = libpipewire-module-loopback
+    name = libpipewire-module-filter-chain
     flags = [ nofail ]
     args = {
       node.description = "Broadcast Filter"
+      media.name        = "Broadcast Filter"
+      filter.graph = {
+        nodes = [
+          {
+            type   = ladspa
+            name   = deepfilter
+            plugin = "libdeep_filter_ladspa"
+            label  = deep_filter_stereo
+            control = {
+              "Attenuation Limit (dB)" = 100
+            }
+          }
+        ]
+      }
+      audio.channels = 2
+      audio.position = [ FL FR ]
       capture.props = {
         node.name    = "broadcast_filter_sink"
         media.class  = Audio/Sink
@@ -877,7 +890,7 @@ fn write_deepfilter_configs(conf_dir: &std::path::Path) -> Result<()> {
 ]
 "#;
 
-    let output_conf = OUTPUT_LOOPBACK_CONF;
+    let output_conf = DEEPFILTER_OUTPUT_CONF;
 
     std::fs::write(conf_dir.join("50-deepfilter-input.conf"), input_conf)?;
     std::fs::write(conf_dir.join("50-deepfilter-output.conf"), output_conf)?;
@@ -1219,6 +1232,15 @@ mod tests {
         }
         assert!(Cli::try_parse_from(["broadcast-ctl", "set-dereverb", "maybe"]).is_err());
         assert!(Commands::SetDereverb { enabled: false }.mutates());
+    }
+
+    #[test]
+    fn test_deepfilter_output_config_filters_stereo() {
+        assert!(DEEPFILTER_OUTPUT_CONF.contains("libpipewire-module-filter-chain"));
+        assert!(DEEPFILTER_OUTPUT_CONF.contains("label  = deep_filter_stereo"));
+        assert!(DEEPFILTER_OUTPUT_CONF.contains("\"Attenuation Limit (dB)\" = 100"));
+        assert!(DEEPFILTER_OUTPUT_CONF.contains("audio.position = [ FL FR ]"));
+        assert!(!DEEPFILTER_OUTPUT_CONF.contains("libpipewire-module-loopback"));
     }
 
     #[test]

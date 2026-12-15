@@ -214,8 +214,8 @@ pub fn set_control(
 /// happens first, because a restart renumbers every node.
 ///
 /// DeepFilterNet stays loaded either way and is switched through its
-/// attenuation control on the mic chain. Its output side is a plain
-/// loopback with no control; bypassing it is routing's job.
+/// attenuation control on the mic chain. Its output chain has the same
+/// control, but bypassing it is routing's job.
 pub fn set_filter_active(
     backend: &dyn PipeWireBackend,
     state: &BroadcastState,
@@ -364,7 +364,8 @@ mod tests {
 
         set_filter_active(&backend, &default_state(), true).unwrap();
 
-        // Only the mic chain has a control; the output side is a loopback.
+        // Only the mic chain is switched through its control; routing
+        // bypasses the output chain when broadcast is off.
         assert_eq!(
             *backend.set_params.borrow(),
             vec![(42, "Props".into(), control_param(DEEPFILTER_CONTROL, 100.0))]
